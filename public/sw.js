@@ -1,15 +1,16 @@
 /**
  * Shadow Proxy - Browser Service Worker (sw.js)
  *
- * Intercepts GET, POST, PUT, DELETE requests and routes them through /proxy.
+ * Traps all navigations and subrequests inside the proxy:
+ * - Intercepts all event.request.mode === 'navigate' requests
  * - Resolves dynamic assets (Cookie Clicker new Image(), new Audio(), main.js)
  *   against active tab's full base URL (e.g. orteil.dashnet.org/cookieclicker/)
- * - Captures root-relative requests (/youtubei/*, /s/*, /videoplayback)
+ * - Captures root-relative requests (/youtubei/*, /s/*, /videoplayback, img/*, snd/*)
  * - Captures cross-origin requests (*.googlevideo.com, *.ytimg.com, *.dashnet.org)
  * - Always forwards credentials: 'include' so cf_proxy_token session cookie is attached
  */
 
-const SW_VERSION = 'v2.2.0';
+const SW_VERSION = 'v2.3.0';
 const clientTargetMap = new Map();
 const clientBaseMap = new Map();
 let lastActiveTargetUrl = 'https://www.youtube.com/';
@@ -62,6 +63,20 @@ function extractTargetFromReferer(referer) {
   return null;
 }
 
+function getActiveBase(event, req) {
+  let active = null;
+  if (event.clientId && clientBaseMap.has(event.clientId)) {
+    active = clientBaseMap.get(event.clientId);
+  }
+  if (!active && event.clientId && clientTargetMap.has(event.clientId)) {
+    active = clientTargetMap.get(event.clientId);
+  }
+  if (!active) {
+    active = extractTargetFromReferer(req.headers.get('Referer'));
+  }
+  return active || lastActiveBase || lastActiveTargetUrl;
+}
+
 function buildFetchOptions(req) {
   const options = {
     method: req.method,
@@ -89,7 +104,45 @@ self.addEventListener('fetch', (event) => {
 
   const reqUrl = new URL(req.url);
 
-  // CASE 1: Request made to current proxy origin
+  // 1. Intercept ALL navigation requests to ensure they remain inside /proxy
+  if (req.mode === 'navigate') {
+    if (reqUrl.origin === currentOrigin) {
+      if (
+        reqUrl.pathname === '/login' ||
+        reqUrl.pathname === '/login.html' ||
+        reqUrl.pathname === '/' ||
+        reqUrl.pathname === '/index.html' ||
+        reqUrl.pathname === '/proxy' ||
+        reqUrl.pathname.startsWith('/proxy/')
+      ) {
+        return; // Allow local landing/login or existing proxy navigation
+      }
+
+      // Rogue local navigation (e.g. user clicked relative link on current origin)
+      event.respondWith(
+        (async () => {
+          const activeBase = getActiveBase(event, req);
+          try {
+            const resolved = new URL(reqUrl.pathname + reqUrl.search, activeBase).href;
+            return Response.redirect(`${currentOrigin}/proxy?url=${encodeURIComponent(resolved)}`, 302);
+          } catch (e) {
+            return fetch(req);
+          }
+        })()
+      );
+      return;
+    } else {
+      // Cross-origin navigation (user clicked external link that escaped)
+      event.respondWith(
+        (async () => {
+          return Response.redirect(`${currentOrigin}/proxy?url=${encodeURIComponent(req.url)}`, 302);
+        })()
+      );
+      return;
+    }
+  }
+
+  // 2. Subresource requests on current origin
   if (reqUrl.origin === currentOrigin) {
     if (isLocalAppRoute(reqUrl.pathname)) {
       if (reqUrl.pathname === '/proxy' || reqUrl.pathname.startsWith('/proxy/')) {
@@ -117,28 +170,7 @@ self.addEventListener('fetch', (event) => {
     // Dynamic assets & rogue root-relative requests (Cookie Clicker main.js/images or YouTube /youtubei/...)
     event.respondWith(
       (async () => {
-        let activeBase = null;
-        if (event.clientId && clientBaseMap.has(event.clientId)) {
-          activeBase = clientBaseMap.get(event.clientId);
-        }
-        if (!activeBase && event.clientId && clientTargetMap.has(event.clientId)) {
-          activeBase = clientTargetMap.get(event.clientId);
-        }
-        if (!activeBase) {
-          activeBase = extractTargetFromReferer(req.headers.get('Referer'));
-        }
-        if (!activeBase) {
-          const allClients = await self.clients.matchAll();
-          for (const client of allClients) {
-            if (clientBaseMap.has(client.id)) {
-              activeBase = clientBaseMap.get(client.id);
-              break;
-            }
-          }
-        }
-        if (!activeBase) {
-          activeBase = lastActiveBase || lastActiveTargetUrl;
-        }
+        const activeBase = getActiveBase(event, req);
 
         try {
           const baseObj = new URL(activeBase);
@@ -168,7 +200,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // CASE 2: Cross-origin requests (*.googlevideo.com, *.ytimg.com, *.dashnet.org, etc.)
+  // 3. Cross-origin subrequests (*.googlevideo.com, *.ytimg.com, *.dashnet.org, etc.)
   event.respondWith(
     (async () => {
       const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(req.url)}`;

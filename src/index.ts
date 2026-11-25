@@ -2,114 +2,66 @@
  * Shadow Proxy - Cloudflare Edge URL Relay
  *
  * Supports both Cloudflare Workers (*.workers.dev) and Cloudflare Pages (*.pages.dev).
- * - Auto-invalidates cookies on every deploy/restart using deploy-signed cf_proxy_token
- * - 1-hour sliding session expiration
+ * - Clean 1-hour login gate (validates against AUTH_TOKEN, no restart invalidation)
+ * - Traps ALL clicked links, form submits, and navigations inside /proxy
  * - Full Cookie Clicker (directory-relative URLs) & YouTube Polymer SPA support
  * - Categorized, user-friendly HTML error pages
  * - Zero-memory streaming HTMLRewriter & byte-range streaming (206)
  */
 
-import { BUILD_DEPLOY_ID } from './version';
-
 export interface Env {
   AUTH_TOKEN?: string;
   ASSETS?: Fetcher;
-  CF_VERSION_METADATA?: {
-    id: string;
-    tag?: string;
-  };
-}
-
-// In-memory runtime instance ID for cold restarts
-const RUNTIME_INSTANCE_ID = crypto.randomUUID();
-
-/**
- * Returns current deployment ID (from Workers version metadata, build timestamp, or cold instance)
- */
-function getDeployId(env: Env): string {
-  if (env.CF_VERSION_METADATA && env.CF_VERSION_METADATA.id) {
-    return env.CF_VERSION_METADATA.id;
-  }
-  return BUILD_DEPLOY_ID || RUNTIME_INSTANCE_ID;
 }
 
 /**
- * Computes signature for deployId + authToken
+ * Computes deterministic HMAC/SHA-256 hash for session cookie validation
  */
-async function computeSignature(deployId: string, authToken: string): Promise<string> {
+async function computeAuthCookieHash(authToken: string): Promise<string> {
   const encoder = new TextEncoder();
-  const data = encoder.encode(`shadow-proxy-sig:${deployId}:${authToken}`);
+  const data = encoder.encode(`shadow-proxy-v1:${authToken}`);
   const hashBuffer = await crypto.subtle.digest('SHA-256', data);
   const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
- * Generates signed session token tied to current deployId
- */
-async function generateSignedSessionToken(env: Env): Promise<string> {
-  const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-  const deployId = getDeployId(env);
-  const sig = await computeSignature(deployId, authToken);
-  return `${deployId}.${sig}`;
-}
-
-/**
- * Validates session token against current deployId and AUTH_TOKEN
- */
-async function isValidSession(token: string, env: Env): Promise<boolean> {
-  const expectedAuthToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-  if (!expectedAuthToken) {
-    return true; // unrestricted access if no AUTH_TOKEN configured
-  }
-
-  if (!token || !token.includes('.')) {
-    return false;
-  }
-
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const [tokenDeployId, tokenSig] = parts;
-
-  // Must match the CURRENT deploy/restart ID
-  const currentDeployId = getDeployId(env);
-  if (tokenDeployId !== currentDeployId) {
-    return false;
-  }
-
-  const expectedSig = await computeSignature(currentDeployId, expectedAuthToken);
-  return tokenSig === expectedSig;
-}
-
-/**
- * Checks overall request authentication (Bearer header, X-Auth-Token, or deploy-signed cookie)
+ * Validates request authentication (Authorization header, X-Auth-Token, or cf_proxy_token cookie)
  */
 async function checkAuth(request: Request, env: Env): Promise<boolean> {
   const expectedToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
   if (!expectedToken) {
-    return true;
+    return true; // No password configured
   }
 
-  // 1. Programmatic Authorization header
+  // 1. Authorization header (Bearer or Raw)
   const authHeader = request.headers.get('Authorization');
   if (authHeader) {
     const raw = authHeader.replace(/^Bearer\s+/i, '').trim();
     if (raw === expectedToken) return true;
   }
 
-  // 2. Programmatic X-Auth-Token header
+  // 2. X-Auth-Token header
   const xAuth = request.headers.get('X-Auth-Token');
   if (xAuth && xAuth.trim() === expectedToken) {
     return true;
   }
 
-  // 3. Browser session cookie (cf_proxy_token)
+  // 3. Browser session cookie
   const cookies = parseCookies(request.headers.get('Cookie'));
-  const sessionToken = cookies['cf_proxy_token'];
-  if (sessionToken) {
-    const valid = await isValidSession(sessionToken, env);
-    if (valid) return true;
+  const cookieVal = cookies['cf_proxy_token'] || cookies['auth_token'];
+  if (cookieVal) {
+    if (cookieVal === expectedToken) return true;
+    const expectedHash = await computeAuthCookieHash(expectedToken);
+    if (cookieVal === expectedHash) return true;
   }
+
+  // 4. URL query fallback (?token=...)
+  try {
+    const url = new URL(request.url);
+    const qToken = url.searchParams.get('token');
+    if (qToken && qToken.trim() === expectedToken) return true;
+  } catch {}
 
   return false;
 }
@@ -129,12 +81,10 @@ function parseCookies(header: string | null): Record<string, string> {
   return cookies;
 }
 
-function buildSessionCookieHeader(token: string, isHttps: boolean): string {
-  return `cf_proxy_token=${encodeURIComponent(token)}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`;
-}
-
-function buildExpiredCookieHeader(): string {
-  return `cf_proxy_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`;
+async function buildSessionCookieHeader(env: Env, isHttps: boolean): Promise<string> {
+  const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
+  const hash = await computeAuthCookieHash(authToken);
+  return `cf_proxy_token=${hash}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`;
 }
 
 function isTopLevelNavigation(request: Request): boolean {
@@ -145,15 +95,15 @@ function isTopLevelNavigation(request: Request): boolean {
 }
 
 /**
- * Returns full base URL ensuring directory URLs keep their trailing slash
- * (Critical for Cookie Clicker: orteil.dashnet.org/cookieclicker/)
+ * Returns full base URL ensuring directory paths retain trailing slash
+ * Critical for Cookie Clicker: orteil.dashnet.org/cookieclicker/
  */
 function getBaseUrlForTarget(targetUrl: URL): string {
   const path = targetUrl.pathname;
   if (!path.endsWith('/')) {
     const lastSlash = path.lastIndexOf('/');
     const lastPart = path.substring(lastSlash + 1);
-    // If lastPart does not have an extension, treat as directory
+    // If lastPart does not contain a file extension, treat as directory
     if (lastPart && !lastPart.includes('.')) {
       const clone = new URL(targetUrl.href);
       clone.pathname = clone.pathname + '/';
@@ -298,7 +248,7 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
     if (str.startsWith(proxyPrefix) || str.startsWith('/proxy?url=')) {
       return str;
     }
-    if (str.startsWith('data:') || str.startsWith('blob:') || str.startsWith('javascript:') || str.startsWith('#')) {
+    if (str.startsWith('data:') || str.startsWith('blob:') || str.startsWith('javascript:') || str.startsWith('#') || str.startsWith('mailto:') || str.startsWith('tel:')) {
       return str;
     }
     try {
@@ -309,7 +259,82 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
     }
   }
 
-  // 1. Fetch wrapper with credentials
+  // 1. Capture-phase link click interceptor - traps ALL navigations inside /proxy
+  document.addEventListener('click', function(e) {
+    var a = e.target && e.target.closest ? e.target.closest('a') : null;
+    if (a) {
+      var rawHref = a.getAttribute('href');
+      if (!rawHref) return;
+      var trimmed = rawHref.trim();
+      if (trimmed.startsWith('#') || trimmed.startsWith('javascript:') || trimmed.startsWith('mailto:') || trimmed.startsWith('tel:')) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      try {
+        var resolved = new URL(rawHref, baseHref).href;
+        var proxiedDest = proxyPrefix + encodeURIComponent(resolved);
+        var targetAttr = (a.getAttribute('target') || '').toLowerCase();
+        if (targetAttr === '_blank') {
+          window.open(proxiedDest, '_blank');
+        } else {
+          window.location.href = proxiedDest;
+        }
+      } catch (err) {
+        window.location.href = a.href.includes('/proxy?url=') ? a.href : proxyPrefix + encodeURIComponent(a.href);
+      }
+    }
+  }, true);
+
+  // 2. Capture-phase form submission interceptor
+  document.addEventListener('submit', function(e) {
+    var form = e.target;
+    if (form) {
+      var rawAction = form.getAttribute('action') || '';
+      try {
+        var resolved = new URL(rawAction, baseHref).href;
+        form.action = proxyPrefix + encodeURIComponent(resolved);
+      } catch (err) {}
+    }
+  }, true);
+
+  // 3. Monkey-patch window.open
+  var origOpenWin = window.open;
+  window.open = function(url, target, features) {
+    if (url) {
+      url = resolveProxied(url);
+    }
+    return origOpenWin.call(this, url, target, features);
+  };
+
+  // 4. Monkey-patch history pushState / replaceState for SPAs
+  var origPushState = history.pushState;
+  history.pushState = function(state, unused, url) {
+    if (url) {
+      try {
+        var absolute = new URL(url, baseHref).href;
+        baseHref = absolute;
+        url = proxyPrefix + encodeURIComponent(absolute);
+      } catch (e) {}
+    }
+    return origPushState.call(this, state, unused, url);
+  };
+
+  var origReplaceState = history.replaceState;
+  history.replaceState = function(state, unused, url) {
+    if (url) {
+      try {
+        var absolute = new URL(url, baseHref).href;
+        baseHref = absolute;
+        url = proxyPrefix + encodeURIComponent(absolute);
+      } catch (e) {}
+    }
+    return origReplaceState.call(this, state, unused, url);
+  };
+
+  // 5. Monkey-patch fetch with credentials: 'include'
   var origFetch = window.fetch;
   window.fetch = function(resource, init) {
     init = init || {};
@@ -325,7 +350,7 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
     return origFetch.call(this, resource, init);
   };
 
-  // 2. XMLHttpRequest wrapper with withCredentials
+  // 6. Monkey-patch XMLHttpRequest with withCredentials = true
   var origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url) {
     var args = Array.prototype.slice.call(arguments);
@@ -336,13 +361,13 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
     return origOpen.apply(this, args);
   };
 
-  // 3. WebSocket interceptor
+  // 7. Monkey-patch WebSocket
   var OrigWebSocket = window.WebSocket;
   window.WebSocket = function(url, protocols) {
     try {
       if (protocols) return new OrigWebSocket(url, protocols);
       return new OrigWebSocket(url);
-    } catch(err) {
+    } catch (err) {
       console.warn('[Shadow Proxy] WebSocket:', url, err);
       return {
         addEventListener: function(){},
@@ -353,41 +378,7 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
     }
   };
 
-  // 4. History pushState / replaceState for SPAs
-  var origPushState = history.pushState;
-  history.pushState = function(state, unused, url) {
-    if (url) {
-      try {
-        var absolute = new URL(url, baseHref).href;
-        baseHref = absolute;
-        url = proxyPrefix + encodeURIComponent(absolute);
-      } catch(e) {}
-    }
-    return origPushState.call(this, state, unused, url);
-  };
-
-  var origReplaceState = history.replaceState;
-  history.replaceState = function(state, unused, url) {
-    if (url) {
-      try {
-        var absolute = new URL(url, baseHref).href;
-        baseHref = absolute;
-        url = proxyPrefix + encodeURIComponent(absolute);
-      } catch(e) {}
-    }
-    return origReplaceState.call(this, state, unused, url);
-  };
-
-  // 5. window.open wrapper
-  var origOpenWin = window.open;
-  window.open = function(url, target, features) {
-    if (url) {
-      url = resolveProxied(url);
-    }
-    return origOpenWin.call(this, url, target, features);
-  };
-
-  // 6. Navigator sendBeacon
+  // 8. Navigator sendBeacon
   if (navigator.sendBeacon) {
     var origSendBeacon = navigator.sendBeacon;
     navigator.sendBeacon = function(url, data) {
@@ -395,36 +386,6 @@ function generateClientScript(targetUrl: URL, baseHref: string): string {
       return origSendBeacon.call(this, url, data);
     };
   }
-
-  // 7. Anchor clicks interception
-  document.addEventListener('click', function(e) {
-    var a = e.target && e.target.closest ? e.target.closest('a') : null;
-    if (a && a.href) {
-      var raw = a.getAttribute('href');
-      if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) return;
-      if (!a.href.includes('/proxy?url=')) {
-        e.preventDefault();
-        try {
-          var resolved = new URL(raw, baseHref).href;
-          window.location.href = proxyPrefix + encodeURIComponent(resolved);
-        } catch(err) {
-          window.location.href = proxyPrefix + encodeURIComponent(a.href);
-        }
-      }
-    }
-  }, true);
-
-  // 8. Form submit interception
-  document.addEventListener('submit', function(e) {
-    var form = e.target;
-    if (form && form.action) {
-      var rawAction = form.getAttribute('action') || '';
-      try {
-        var resolved = new URL(rawAction, baseHref).href;
-        form.action = proxyPrefix + encodeURIComponent(resolved);
-      } catch(err) {}
-    }
-  }, true);
 })();
 </script>
 `;
@@ -460,7 +421,7 @@ function renderErrorPage(options: {
     case 'BLOCKED':
       badge = '🛡️ Blocked by Website Security';
       title = 'Blocked by Website Security';
-      description = `The target site refused the connection (HTTP ${options.statusCode}). Many sites (like YouTube, Cloudflare-protected endpoints, or banking portals) employ anti-bot filters that restrict traffic from datacenter/cloud IP addresses.`;
+      description = `The target site refused the connection (HTTP ${options.statusCode}). Many sites (like YouTube, Cloudflare-protected endpoints, or banking portals) employ anti-bot filters that restrict traffic from cloud/proxy servers.`;
       suggestion = 'This is an upstream restriction from the target site. For media sites, try navigating to a specific video link directly or try a different website.';
       break;
     case 'TIMEOUT':
@@ -490,7 +451,7 @@ function renderErrorPage(options: {
       --bg: #070913;
       --card-bg: rgba(14, 18, 36, 0.85);
       --border: rgba(120, 42, 212, 0.25);
-      --gradient-primary: linear-gradient(90deg, #3939FF 0%, #782AD4 100%);
+      --gradient-90: linear-gradient(90deg, #3939FF 0%, #782AD4 100%);
       --text-main: #f3f4f6;
       --text-muted: #9ca3af;
     }
@@ -535,7 +496,7 @@ function renderErrorPage(options: {
       font-size: 1.85rem;
       font-weight: 800;
       letter-spacing: -0.025em;
-      background: var(--gradient-primary);
+      background: var(--gradient-90);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       margin-bottom: 1rem;
@@ -570,7 +531,7 @@ function renderErrorPage(options: {
       align-items: center;
       gap: 0.5rem;
       padding: 0.9rem 1.75rem;
-      background: var(--gradient-primary);
+      background: var(--gradient-90);
       color: white;
       text-decoration: none;
       font-weight: 700;
@@ -629,7 +590,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
         status: 302,
         headers: {
           Location: `/login?redirect=${encodeURIComponent(requestUrl.pathname + requestUrl.search)}`,
-          'Set-Cookie': buildExpiredCookieHeader(),
           'Cache-Control': 'no-store, no-cache, must-revalidate',
         },
       });
@@ -883,8 +843,8 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 
   // Sliding 1-hour session renewal
   if (isNav && env.AUTH_TOKEN) {
-    const freshToken = await generateSignedSessionToken(env);
-    responseHeaders.set('Set-Cookie', buildSessionCookieHeader(freshToken, isHttps));
+    const cookieHeader = await buildSessionCookieHeader(env, isHttps);
+    responseHeaders.set('Set-Cookie', cookieHeader);
   }
 
   const baseHref = getBaseUrlForTarget(targetUrl);
@@ -941,7 +901,7 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
     const authRequired = Boolean(env.AUTH_TOKEN && env.AUTH_TOKEN.trim().length > 0);
     const authenticated = await checkAuth(request, env);
     return new Response(
-      JSON.stringify({ authenticated, authRequired, deployId: getDeployId(env) }),
+      JSON.stringify({ authenticated, authRequired }),
       {
         headers: {
           'Content-Type': 'application/json',
@@ -969,14 +929,14 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
 
     const expected = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
     if (!expected || token.trim() === expected) {
-      const signedToken = await generateSignedSessionToken(env);
+      const cookieHeader = await buildSessionCookieHeader(env, isHttps);
       return new Response(
         JSON.stringify({ ok: true, message: 'Authentication successful' }),
         {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'Set-Cookie': buildSessionCookieHeader(signedToken, isHttps),
+            'Set-Cookie': cookieHeader,
           },
         }
       );
@@ -999,7 +959,7 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
         status: 200,
         headers: {
           'Content-Type': 'application/json',
-          'Set-Cookie': buildExpiredCookieHeader(),
+          'Set-Cookie': `cf_proxy_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
         },
       }
     );
@@ -1042,7 +1002,6 @@ export default {
         status: 302,
         headers: {
           Location: '/login',
-          'Set-Cookie': buildExpiredCookieHeader(),
           'Cache-Control': 'no-store, no-cache, must-revalidate',
         },
       });
@@ -1055,8 +1014,8 @@ export default {
         const newHeaders = new Headers(assetRes.headers);
         newHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         if (env.AUTH_TOKEN) {
-          const freshToken = await generateSignedSessionToken(env);
-          newHeaders.set('Set-Cookie', buildSessionCookieHeader(freshToken, isHttps));
+          const cookieHeader = await buildSessionCookieHeader(env, isHttps);
+          newHeaders.set('Set-Cookie', cookieHeader);
         }
         return new Response(assetRes.body, {
           status: assetRes.status,
