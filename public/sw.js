@@ -174,21 +174,7 @@ self.addEventListener('fetch', (event) => {
 
         try {
           const baseObj = new URL(activeBase);
-          let resolved;
-
-          // If the path is a well-known site root API, resolve to origin
-          if (
-            reqUrl.pathname.startsWith('/youtubei/') ||
-            reqUrl.pathname.startsWith('/s/') ||
-            reqUrl.pathname.startsWith('/videoplayback') ||
-            reqUrl.pathname.startsWith('/api/') ||
-            reqUrl.pathname.startsWith(baseObj.pathname)
-          ) {
-            resolved = new URL(reqUrl.pathname + reqUrl.search, baseObj.origin).href;
-          } else {
-            // Directory-relative assets (Cookie Clicker: img/perfectCookie.png, snd/press.mp3, main.js)
-            resolved = new URL('.' + reqUrl.pathname + reqUrl.search, activeBase).href;
-          }
+          const resolved = new URL(reqUrl.pathname + reqUrl.search, baseObj.origin).href;
 
           const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
           return fetch(new Request(proxiedUrl, buildFetchOptions(req)));
