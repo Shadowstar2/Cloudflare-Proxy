@@ -4,8 +4,8 @@
   "description": "High-performance edge URL proxy with client-side Service Worker rewriting for Cloudflare Workers free tier",
   "main": "src/index.ts",
   "scripts": {
-    "dev": "wrangler dev",
-    "build": "tsc --noEmit",
+    "dev": "node scripts/generate-version.js && wrangler dev",
+    "build": "node scripts/generate-version.js && tsc --noEmit",
     "deploy": "wrangler deploy"
   },
   "keywords": [

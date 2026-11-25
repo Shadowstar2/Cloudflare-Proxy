@@ -2,14 +2,18 @@
  * Shadow Proxy - Browser Service Worker (sw.js)
  *
  * Intercepts GET, POST, PUT, DELETE requests and routes them through /proxy.
+ * - Resolves dynamic assets (Cookie Clicker new Image(), new Audio(), main.js)
+ *   against active tab's full base URL (e.g. orteil.dashnet.org/cookieclicker/)
  * - Captures root-relative requests (/youtubei/*, /s/*, /videoplayback)
- * - Captures cross-origin requests (*.googlevideo.com, *.ytimg.com)
- * - Always sends credentials: 'include' so cf_proxy_token cookie is attached
+ * - Captures cross-origin requests (*.googlevideo.com, *.ytimg.com, *.dashnet.org)
+ * - Always forwards credentials: 'include' so cf_proxy_token session cookie is attached
  */
 
-const SW_VERSION = 'v2.1.0';
+const SW_VERSION = 'v2.2.0';
 const clientTargetMap = new Map();
-let lastActiveTargetUrl = 'https://www.youtube.com';
+const clientBaseMap = new Map();
+let lastActiveTargetUrl = 'https://www.youtube.com/';
+let lastActiveBase = 'https://www.youtube.com/';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -23,8 +27,10 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SET_TARGET_URL') {
     if (event.data.targetUrl) {
       lastActiveTargetUrl = event.data.targetUrl;
+      lastActiveBase = event.data.baseHref || event.data.targetUrl;
       if (event.source && event.source.id) {
         clientTargetMap.set(event.source.id, event.data.targetUrl);
+        clientBaseMap.set(event.source.id, lastActiveBase);
       }
     }
   }
@@ -94,38 +100,64 @@ self.addEventListener('fetch', (event) => {
 
         if (targetUrl) {
           lastActiveTargetUrl = targetUrl;
-          if (event.clientId) clientTargetMap.set(event.clientId, targetUrl);
-          if (event.resultingClientId) clientTargetMap.set(event.resultingClientId, targetUrl);
+          lastActiveBase = targetUrl;
+          if (event.clientId) {
+            clientTargetMap.set(event.clientId, targetUrl);
+            clientBaseMap.set(event.clientId, targetUrl);
+          }
+          if (event.resultingClientId) {
+            clientTargetMap.set(event.resultingClientId, targetUrl);
+            clientBaseMap.set(event.resultingClientId, targetUrl);
+          }
         }
       }
       return; // Direct pass-through
     }
 
-    // Rogue root-relative requests (e.g. /youtubei/v1/browse, /s/player/..., /videoplayback)
+    // Dynamic assets & rogue root-relative requests (Cookie Clicker main.js/images or YouTube /youtubei/...)
     event.respondWith(
       (async () => {
-        let activeTarget = null;
-        if (event.clientId && clientTargetMap.has(event.clientId)) {
-          activeTarget = clientTargetMap.get(event.clientId);
+        let activeBase = null;
+        if (event.clientId && clientBaseMap.has(event.clientId)) {
+          activeBase = clientBaseMap.get(event.clientId);
         }
-        if (!activeTarget) {
-          activeTarget = extractTargetFromReferer(req.headers.get('Referer'));
+        if (!activeBase && event.clientId && clientTargetMap.has(event.clientId)) {
+          activeBase = clientTargetMap.get(event.clientId);
         }
-        if (!activeTarget) {
+        if (!activeBase) {
+          activeBase = extractTargetFromReferer(req.headers.get('Referer'));
+        }
+        if (!activeBase) {
           const allClients = await self.clients.matchAll();
           for (const client of allClients) {
-            if (clientTargetMap.has(client.id)) {
-              activeTarget = clientTargetMap.get(client.id);
+            if (clientBaseMap.has(client.id)) {
+              activeBase = clientBaseMap.get(client.id);
               break;
             }
           }
         }
-        if (!activeTarget) {
-          activeTarget = lastActiveTargetUrl;
+        if (!activeBase) {
+          activeBase = lastActiveBase || lastActiveTargetUrl;
         }
 
         try {
-          const resolved = new URL(reqUrl.pathname + reqUrl.search, activeTarget).href;
+          const baseObj = new URL(activeBase);
+          let resolved;
+
+          // If the path is a well-known site root API, resolve to origin
+          if (
+            reqUrl.pathname.startsWith('/youtubei/') ||
+            reqUrl.pathname.startsWith('/s/') ||
+            reqUrl.pathname.startsWith('/videoplayback') ||
+            reqUrl.pathname.startsWith('/api/') ||
+            reqUrl.pathname.startsWith(baseObj.pathname)
+          ) {
+            resolved = new URL(reqUrl.pathname + reqUrl.search, baseObj.origin).href;
+          } else {
+            // Directory-relative assets (Cookie Clicker: img/perfectCookie.png, snd/press.mp3, main.js)
+            resolved = new URL('.' + reqUrl.pathname + reqUrl.search, activeBase).href;
+          }
+
           const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
           return fetch(new Request(proxiedUrl, buildFetchOptions(req)));
         } catch (e) {
@@ -136,7 +168,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // CASE 2: Cross-origin requests (*.googlevideo.com, *.ytimg.com, *.youtube.com, etc.)
+  // CASE 2: Cross-origin requests (*.googlevideo.com, *.ytimg.com, *.dashnet.org, etc.)
   event.respondWith(
     (async () => {
       const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(req.url)}`;
