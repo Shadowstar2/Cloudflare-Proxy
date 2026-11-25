@@ -1,12 +1,12 @@
 /**
- * Cloudflare Workers Edge URL Proxy
+ * Cloudflare Edge URL Proxy
  *
- * Designed for ~5 concurrent users within Cloudflare free tier limits:
- * - 0 memory buffering: Streams response bodies directly via response.body
- * - Minimal CPU usage (<10ms) per request
- * - Strips CSP/frame restrictive headers and rewrites redirects
- * - Preserves caching for static assets (images, CSS, JS, fonts)
- * - Shared-secret authentication (AUTH_TOKEN) via cookie or header
+ * Supports both Cloudflare Workers (*.workers.dev) and Cloudflare Pages (*.pages.dev).
+ * - Streaming HTMLRewriter for YouTube & complex site attribute/URL rewriting
+ * - Byte-range streaming for YouTube media & 206 Partial Content
+ * - Dedicated /login gate with 1-hour sliding expiration session cookie (cf_proxy_token)
+ * - Zero-memory response body streaming (<10ms CPU)
+ * - Client-side SPA execution interception
  */
 
 export interface Env {
@@ -101,10 +101,26 @@ function isAuthenticated(request: Request, env: Env): boolean {
 }
 
 /**
+ * Builds a sliding 1-hour session cookie header
+ */
+function buildSessionCookie(token: string, isHttps: boolean): string {
+  return `cf_proxy_token=${encodeURIComponent(token)}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`;
+}
+
+/**
+ * Checks if request is a top-level browser navigation eligible for sliding session renewal
+ */
+function isTopLevelNavigation(request: Request): boolean {
+  const mode = request.headers.get('Sec-Fetch-Mode');
+  if (mode === 'navigate') return true;
+  const accept = request.headers.get('Accept') || '';
+  return accept.includes('text/html');
+}
+
+/**
  * Extracts and normalizes target URL from /proxy?url=... or /proxy/<url>
  */
 function extractTargetUrl(requestUrl: URL): string | null {
-  // Option A: /proxy?url=https://example.com
   const queryUrl = requestUrl.searchParams.get('url');
   if (queryUrl) {
     let trimmed = queryUrl.trim();
@@ -114,7 +130,6 @@ function extractTargetUrl(requestUrl: URL): string | null {
     return trimmed;
   }
 
-  // Option B: /proxy/https://example.com or /proxy/https%3A%2F%2F...
   if (requestUrl.pathname.startsWith('/proxy/')) {
     let rawPath = requestUrl.pathname.slice('/proxy/'.length);
     if (requestUrl.search) {
@@ -123,7 +138,7 @@ function extractTargetUrl(requestUrl: URL): string | null {
     try {
       rawPath = decodeURIComponent(rawPath);
     } catch {
-      // ignore decode error and use rawPath
+      // ignore
     }
     let trimmed = rawPath.trim();
     if (!/^https?:\/\//i.test(trimmed)) {
@@ -136,27 +151,273 @@ function extractTargetUrl(requestUrl: URL): string | null {
 }
 
 /**
- * Handles /proxy endpoint with pass-through streaming
+ * Rewrites URLs to route through /proxy
+ */
+function rewriteUrl(raw: string, baseUrl: string, proxyOrigin: string): string {
+  if (!raw) return raw;
+  const trimmed = raw.trim();
+  if (
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('javascript:') ||
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('mailto:') ||
+    trimmed.startsWith('tel:')
+  ) {
+    return raw;
+  }
+  if (
+    trimmed.startsWith('/proxy?url=') ||
+    trimmed.startsWith(proxyOrigin + '/proxy?url=') ||
+    trimmed.startsWith('/proxy/')
+  ) {
+    return raw;
+  }
+
+  try {
+    const resolved = new URL(trimmed, baseUrl).href;
+    return `${proxyOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Rewrites comma-separated srcset attributes
+ */
+function rewriteSrcset(srcset: string, baseUrl: string, proxyOrigin: string): string {
+  if (!srcset) return srcset;
+  const parts = srcset.split(',');
+  return parts
+    .map((part) => {
+      const trimmed = part.trim();
+      if (!trimmed) return part;
+      const subParts = trimmed.split(/\s+/);
+      const url = subParts[0];
+      const descriptor = subParts.slice(1).join(' ');
+      const rewritten = rewriteUrl(url, baseUrl, proxyOrigin);
+      return descriptor ? `${rewritten} ${descriptor}` : rewritten;
+    })
+    .join(', ');
+}
+
+/**
+ * HTMLRewriter Handler for attributes (href, src, action, poster, srcset)
+ */
+class AttributeRewriter {
+  constructor(
+    private attributeName: string,
+    private baseUrl: string,
+    private proxyOrigin: string,
+    private isSrcset: boolean = false
+  ) {}
+
+  element(element: Element) {
+    const attribute = element.getAttribute(this.attributeName);
+    if (attribute) {
+      if (this.isSrcset) {
+        element.setAttribute(
+          this.attributeName,
+          rewriteSrcset(attribute, this.baseUrl, this.proxyOrigin)
+        );
+      } else {
+        element.setAttribute(
+          this.attributeName,
+          rewriteUrl(attribute, this.baseUrl, this.proxyOrigin)
+        );
+      }
+    }
+  }
+}
+
+/**
+ * HTMLRewriter Handler to inject client interceptor script at top of <head>
+ */
+class HeadInjector {
+  constructor(private clientScript: string) {}
+
+  element(element: Element) {
+    element.prepend(this.clientScript, { html: true });
+  }
+}
+
+/**
+ * Generates the client interception script
+ */
+function generateClientScript(targetUrl: URL): string {
+  return `
+<!-- Cloudflare Proxy Interceptor Runtime -->
+<base href="${targetUrl.href}">
+<script data-cf-proxy="runtime">
+(function() {
+  var targetUrl = ${JSON.stringify(targetUrl.href)};
+  var targetOrigin = ${JSON.stringify(targetUrl.origin)};
+  var proxyPrefix = window.location.origin + '/proxy?url=';
+
+  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage({
+      type: 'SET_TARGET_URL',
+      targetUrl: targetUrl,
+      targetOrigin: targetOrigin
+    });
+  }
+
+  function resolveProxied(inputUrl) {
+    if (!inputUrl) return inputUrl;
+    var str = String(inputUrl).trim();
+    if (str.startsWith(proxyPrefix) || str.startsWith('/proxy?url=')) {
+      return str;
+    }
+    if (str.startsWith('data:') || str.startsWith('blob:') || str.startsWith('javascript:') || str.startsWith('#')) {
+      return str;
+    }
+    try {
+      var absolute = new URL(str, targetUrl).href;
+      return proxyPrefix + encodeURIComponent(absolute);
+    } catch (e) {
+      return str;
+    }
+  }
+
+  // 1. Monkey-patch fetch
+  var origFetch = window.fetch;
+  window.fetch = function(resource, init) {
+    if (typeof resource === 'string' || resource instanceof URL) {
+      resource = resolveProxied(resource);
+    } else if (resource && resource.url) {
+      try {
+        var proxied = resolveProxied(resource.url);
+        resource = new Request(proxied, resource);
+      } catch (e) {}
+    }
+    return origFetch.call(this, resource, init);
+  };
+
+  // 2. Monkey-patch XMLHttpRequest
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    var args = Array.prototype.slice.call(arguments);
+    if (url && typeof url === 'string') {
+      args[1] = resolveProxied(url);
+    }
+    return origOpen.apply(this, args);
+  };
+
+  // 3. Monkey-patch WebSocket (graceful handler)
+  var OrigWebSocket = window.WebSocket;
+  window.WebSocket = function(url, protocols) {
+    try {
+      if (protocols) return new OrigWebSocket(url, protocols);
+      return new OrigWebSocket(url);
+    } catch(err) {
+      console.warn('[Proxy] WebSocket intercepted:', url, err);
+      return {
+        addEventListener: function(){},
+        removeEventListener: function(){},
+        send: function(){},
+        close: function(){}
+      };
+    }
+  };
+
+  // 4. Monkey-patch history pushState / replaceState for SPAs (YouTube Polymer)
+  var origPushState = history.pushState;
+  history.pushState = function(state, unused, url) {
+    if (url) {
+      try {
+        var absolute = new URL(url, targetUrl).href;
+        targetUrl = absolute;
+        url = proxyPrefix + encodeURIComponent(absolute);
+      } catch(e) {}
+    }
+    return origPushState.call(this, state, unused, url);
+  };
+
+  var origReplaceState = history.replaceState;
+  history.replaceState = function(state, unused, url) {
+    if (url) {
+      try {
+        var absolute = new URL(url, targetUrl).href;
+        targetUrl = absolute;
+        url = proxyPrefix + encodeURIComponent(absolute);
+      } catch(e) {}
+    }
+    return origReplaceState.call(this, state, unused, url);
+  };
+
+  // 5. Monkey-patch window.open
+  var origOpenWin = window.open;
+  window.open = function(url, target, features) {
+    if (url) {
+      url = resolveProxied(url);
+    }
+    return origOpenWin.call(this, url, target, features);
+  };
+
+  // 6. Monkey-patch navigator.sendBeacon
+  if (navigator.sendBeacon) {
+    var origSendBeacon = navigator.sendBeacon;
+    navigator.sendBeacon = function(url, data) {
+      if (url) url = resolveProxied(url);
+      return origSendBeacon.call(this, url, data);
+    };
+  }
+
+  // 7. Intercept anchor clicks
+  document.addEventListener('click', function(e) {
+    var a = e.target && e.target.closest ? e.target.closest('a') : null;
+    if (a && a.href) {
+      var raw = a.getAttribute('href');
+      if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) return;
+      if (!a.href.includes('/proxy?url=')) {
+        e.preventDefault();
+        try {
+          var resolved = new URL(raw, targetUrl).href;
+          window.location.href = proxyPrefix + encodeURIComponent(resolved);
+        } catch(err) {
+          window.location.href = proxyPrefix + encodeURIComponent(a.href);
+        }
+      }
+    }
+  }, true);
+
+  // 8. Intercept form submits
+  document.addEventListener('submit', function(e) {
+    var form = e.target;
+    if (form && form.action) {
+      var rawAction = form.getAttribute('action') || '';
+      try {
+        var resolved = new URL(rawAction, targetUrl).href;
+        form.action = proxyPrefix + encodeURIComponent(resolved);
+      } catch(err) {}
+    }
+  }, true);
+})();
+</script>
+`;
+}
+
+/**
+ * Handles /proxy endpoint with pass-through streaming & HTMLRewriter
  */
 async function handleProxy(request: Request, env: Env): Promise<Response> {
   const requestUrl = new URL(request.url);
+  const isHttps = requestUrl.protocol === 'https:';
 
   // Authentication check
   if (!isAuthenticated(request, env)) {
-    const acceptHeader = request.headers.get('Accept') || '';
-    if (acceptHeader.includes('text/html')) {
-      // Redirect browser navigation to unlock page
+    if (isTopLevelNavigation(request)) {
       return new Response(null, {
         status: 302,
         headers: {
-          Location: '/?auth_required=1',
+          Location: `/login?redirect=${encodeURIComponent(requestUrl.pathname + requestUrl.search)}`,
         },
       });
     }
     return new Response(
       JSON.stringify({
         error: 'Unauthorized',
-        message: 'Valid AUTH_TOKEN is required via header, cookie, or query parameter.',
+        message: 'Valid session required. Please authenticate at /login.',
       }),
       {
         status: 401,
@@ -238,7 +499,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     const lowerKey = key.toLowerCase();
     if (!disallowedClientHeaders.has(lowerKey)) {
       if (lowerKey === 'cookie') {
-        // Strip out proxy-specific auth cookies before forwarding upstream
         const cookies = parseCookies(value);
         delete cookies['cf_proxy_token'];
         delete cookies['auth_token'];
@@ -254,6 +514,16 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     }
   });
 
+  // Preserve Range & If-Range headers for video/audio streaming (YouTube)
+  const rangeHeader = request.headers.get('Range');
+  if (rangeHeader) {
+    upstreamHeaders.set('Range', rangeHeader);
+  }
+  const ifRange = request.headers.get('If-Range');
+  if (ifRange) {
+    upstreamHeaders.set('If-Range', ifRange);
+  }
+
   upstreamHeaders.set('Host', targetUrl.host);
   upstreamHeaders.set('Referer', targetUrl.href);
   upstreamHeaders.set('Origin', targetUrl.origin);
@@ -264,7 +534,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Pass-through body for methods with payload
   const hasBody = !['GET', 'HEAD'].includes(request.method);
 
   let upstreamResponse: Response;
@@ -273,7 +542,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
       method: request.method,
       headers: upstreamHeaders,
       body: hasBody ? request.body : undefined,
-      redirect: 'manual', // Intercept 3xx redirects so we can rewrite Location
+      redirect: 'manual', // Intercept 3xx redirects to rewrite Location
     });
   } catch (err: unknown) {
     const errorMessage = err instanceof Error ? err.message : String(err);
@@ -302,8 +571,8 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     'content-security-policy-report-only',
     'x-frame-options',
     'cross-origin-embedder-policy',
-    'cross-origin-resource-policy',
     'cross-origin-opener-policy',
+    'cross-origin-resource-policy',
   ];
   for (const header of headersToStrip) {
     responseHeaders.delete(header);
@@ -319,7 +588,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
         `${requestUrl.origin}/proxy?url=${encodeURIComponent(resolvedRedirect)}`
       );
     } catch {
-      // Leave unresolvable location as is
+      // Leave unresolvable location
     }
   }
 
@@ -328,12 +597,18 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   responseHeaders.set('Access-Control-Allow-Credentials', 'true');
   responseHeaders.set('Access-Control-Expose-Headers', '*');
 
-  // 4. Preserve and optimize caching headers for static assets
-  const contentType = responseHeaders.get('content-type');
+  // 4. Preserve Range & Accept-Ranges headers for video media
+  if (upstreamResponse.headers.has('accept-ranges')) {
+    responseHeaders.set('accept-ranges', upstreamResponse.headers.get('accept-ranges')!);
+  }
+  if (upstreamResponse.headers.has('content-range')) {
+    responseHeaders.set('content-range', upstreamResponse.headers.get('content-range')!);
+  }
+
+  // 5. Preserve and optimize caching headers for static assets
+  const contentType = responseHeaders.get('content-type') || '';
   if (isStaticAsset(targetUrl.pathname, contentType)) {
-    // Preserve ETag and Last-Modified automatically from upstreamResponse.headers
     if (!responseHeaders.has('cache-control')) {
-      // Set sensible cache defaults to save Cloudflare Worker requests on free tier
       responseHeaders.set(
         'Cache-Control',
         'public, max-age=86400, stale-while-revalidate=604800'
@@ -341,11 +616,47 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  // Expose current target URL in header so Service Worker can read it
+  // 6. Sliding session: refresh 1-hour cookie on top-level navigation
+  if (isTopLevelNavigation(request) && env.AUTH_TOKEN) {
+    responseHeaders.set('Set-Cookie', buildSessionCookie(env.AUTH_TOKEN.trim(), isHttps));
+  }
+
   responseHeaders.set('X-Proxied-Url', targetUrl.href);
   responseHeaders.set('X-Proxied-Origin', targetUrl.origin);
 
-  // 5. Zero-memory stream return directly via response.body
+  // 7. Streaming HTMLRewriter for text/html responses
+  if (contentType.includes('text/html') && upstreamResponse.body) {
+    responseHeaders.delete('content-length'); // Length changes after rewriting/injection
+
+    const clientScript = generateClientScript(targetUrl);
+    const rewriter = new HTMLRewriter()
+      .on('head', new HeadInjector(clientScript))
+      .on('a', new AttributeRewriter('href', targetUrl.href, requestUrl.origin))
+      .on('link', new AttributeRewriter('href', targetUrl.href, requestUrl.origin))
+      .on('area', new AttributeRewriter('href', targetUrl.href, requestUrl.origin))
+      .on('script', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('img', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('img', new AttributeRewriter('srcset', targetUrl.href, requestUrl.origin, true))
+      .on('iframe', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('form', new AttributeRewriter('action', targetUrl.href, requestUrl.origin))
+      .on('video', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('video', new AttributeRewriter('poster', targetUrl.href, requestUrl.origin))
+      .on('audio', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('source', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('source', new AttributeRewriter('srcset', targetUrl.href, requestUrl.origin, true))
+      .on('track', new AttributeRewriter('src', targetUrl.href, requestUrl.origin))
+      .on('embed', new AttributeRewriter('src', targetUrl.href, requestUrl.origin));
+
+    return rewriter.transform(
+      new Response(upstreamResponse.body, {
+        status: upstreamResponse.status,
+        statusText: upstreamResponse.statusText,
+        headers: responseHeaders,
+      })
+    );
+  }
+
+  // Direct pass-through stream for non-HTML (video, audio, JS, CSS, images, etc.)
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
     statusText: upstreamResponse.statusText,
@@ -359,7 +670,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 async function handleAuth(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const isHttps = url.protocol === 'https:';
-  const cookieOptions = `Path=/; SameSite=Lax; Max-Age=2592000; HttpOnly${isHttps ? '; Secure' : ''}`;
 
   // GET /api/auth/status
   if (url.pathname === '/api/auth/status') {
@@ -400,7 +710,7 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'Set-Cookie': `cf_proxy_token=${encodeURIComponent(token.trim())}; ${cookieOptions}`,
+            'Set-Cookie': buildSessionCookie(token.trim(), isHttps),
           },
         }
       );
@@ -435,18 +745,55 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === 'https:';
 
-    // 1. Route /proxy requests
-    if (url.pathname === '/proxy' || url.pathname.startsWith('/proxy/')) {
-      return handleProxy(request, env);
+    // 1. Dedicated login route (/login or /login.html)
+    if (url.pathname === '/login' || url.pathname === '/login.html') {
+      if (env.ASSETS) {
+        const loginReq = new Request(new URL('/login.html', request.url).href, request);
+        return env.ASSETS.fetch(loginReq);
+      }
+      return new Response('Login page not found', { status: 404 });
     }
 
-    // 2. Route /api/auth requests
+    // 2. Auth API endpoints
     if (url.pathname.startsWith('/api/auth')) {
       return handleAuth(request, env);
     }
 
-    // 3. Fallback to Static Assets (index.html, sw.js, css, etc.)
+    // 3. /proxy endpoint
+    if (url.pathname === '/proxy' || url.pathname.startsWith('/proxy/')) {
+      return handleProxy(request, env);
+    }
+
+    // 4. Root / index.html access protection
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      if (!isAuthenticated(request, env)) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: '/login',
+          },
+        });
+      }
+
+      // Refresh sliding 1-hour session on home page visit
+      if (env.ASSETS) {
+        const assetRes = await env.ASSETS.fetch(request);
+        if (env.AUTH_TOKEN) {
+          const newHeaders = new Headers(assetRes.headers);
+          newHeaders.set('Set-Cookie', buildSessionCookie(env.AUTH_TOKEN.trim(), isHttps));
+          return new Response(assetRes.body, {
+            status: assetRes.status,
+            statusText: assetRes.statusText,
+            headers: newHeaders,
+          });
+        }
+        return assetRes;
+      }
+    }
+
+    // 5. Static assets fallback (sw.js, favicon.ico, etc.)
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
