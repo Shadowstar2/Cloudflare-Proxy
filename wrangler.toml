@@ -3,10 +3,11 @@ main = "src/index.ts"
 compatibility_date = "2024-09-23"
 
 # Cloudflare Workers Static Assets
-# Serves public/ directly from Cloudflare's CDN edge without consuming Worker compute
+# run_worker_first ensures all requests hit src/index.ts before serving static files
 [assets]
 directory = "./public"
 binding = "ASSETS"
+run_worker_first = true
 
 [vars]
 # Add non-sensitive environment variables here.

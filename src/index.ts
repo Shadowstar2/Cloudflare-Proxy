@@ -1,12 +1,12 @@
 /**
- * Cloudflare Edge URL Proxy
+ * Shadow Proxy - Cloudflare Edge URL Relay
  *
  * Supports both Cloudflare Workers (*.workers.dev) and Cloudflare Pages (*.pages.dev).
- * - Streaming HTMLRewriter for YouTube & complex site attribute/URL rewriting
+ * - Enforces /login gate before serving static assets (run_worker_first)
+ * - 1-hour sliding expiration session cookie (cf_proxy_token)
+ * - Full YouTube Polymer / SPA support (forwards POST JSON API calls & headers)
+ * - Native streaming HTMLRewriter without server memory buffering
  * - Byte-range streaming for YouTube media & 206 Partial Content
- * - Dedicated /login gate with 1-hour sliding expiration session cookie (cf_proxy_token)
- * - Zero-memory response body streaming (<10ms CPU)
- * - Client-side SPA execution interception
  */
 
 export interface Env {
@@ -14,13 +14,9 @@ export interface Env {
   ASSETS?: Fetcher;
 }
 
-// File extensions and content-types considered static assets for caching
 const STATIC_EXTENSIONS = /\.(?:png|jpe?g|gif|webp|svg|ico|css|js|mjs|woff|woff2|ttf|otf|eot|mp4|webm|mp3|ogg|wav|pdf)$/i;
 const STATIC_MIME_TYPES = /^(?:image\/|font\/|video\/|audio\/|text\/css|application\/javascript|text\/javascript)/i;
 
-/**
- * Checks if the request is for a static asset
- */
 function isStaticAsset(pathname: string, contentType: string | null): boolean {
   if (STATIC_EXTENSIONS.test(pathname)) {
     return true;
@@ -31,9 +27,6 @@ function isStaticAsset(pathname: string, contentType: string | null): boolean {
   return false;
 }
 
-/**
- * Parses cookies from Cookie header
- */
 function parseCookies(header: string | null): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!header) return cookies;
@@ -49,18 +42,9 @@ function parseCookies(header: string | null): Record<string, string> {
   return cookies;
 }
 
-/**
- * Authenticates request against env.AUTH_TOKEN.
- * Accepts token via:
- * 1. Authorization: Bearer <token>
- * 2. X-Auth-Token: <token>
- * 3. Cookie: cf_proxy_token=<token> or auth_token=<token>
- * 4. URL query: ?token=<token>
- */
 function isAuthenticated(request: Request, env: Env): boolean {
   const expectedToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
   if (!expectedToken) {
-    // If no AUTH_TOKEN configured, access is unrestricted
     return true;
   }
 
@@ -86,7 +70,7 @@ function isAuthenticated(request: Request, env: Env): boolean {
     return true;
   }
 
-  // 4. Query param (fallback for initial direct browser links)
+  // 4. Query param
   try {
     const url = new URL(request.url);
     const queryToken = url.searchParams.get('token');
@@ -100,16 +84,10 @@ function isAuthenticated(request: Request, env: Env): boolean {
   return false;
 }
 
-/**
- * Builds a sliding 1-hour session cookie header
- */
 function buildSessionCookie(token: string, isHttps: boolean): string {
   return `cf_proxy_token=${encodeURIComponent(token)}; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`;
 }
 
-/**
- * Checks if request is a top-level browser navigation eligible for sliding session renewal
- */
 function isTopLevelNavigation(request: Request): boolean {
   const mode = request.headers.get('Sec-Fetch-Mode');
   if (mode === 'navigate') return true;
@@ -117,9 +95,6 @@ function isTopLevelNavigation(request: Request): boolean {
   return accept.includes('text/html');
 }
 
-/**
- * Extracts and normalizes target URL from /proxy?url=... or /proxy/<url>
- */
 function extractTargetUrl(requestUrl: URL): string | null {
   const queryUrl = requestUrl.searchParams.get('url');
   if (queryUrl) {
@@ -150,9 +125,6 @@ function extractTargetUrl(requestUrl: URL): string | null {
   return null;
 }
 
-/**
- * Rewrites URLs to route through /proxy
- */
 function rewriteUrl(raw: string, baseUrl: string, proxyOrigin: string): string {
   if (!raw) return raw;
   const trimmed = raw.trim();
@@ -182,9 +154,6 @@ function rewriteUrl(raw: string, baseUrl: string, proxyOrigin: string): string {
   }
 }
 
-/**
- * Rewrites comma-separated srcset attributes
- */
 function rewriteSrcset(srcset: string, baseUrl: string, proxyOrigin: string): string {
   if (!srcset) return srcset;
   const parts = srcset.split(',');
@@ -201,9 +170,6 @@ function rewriteSrcset(srcset: string, baseUrl: string, proxyOrigin: string): st
     .join(', ');
 }
 
-/**
- * HTMLRewriter Handler for attributes (href, src, action, poster, srcset)
- */
 class AttributeRewriter {
   constructor(
     private attributeName: string,
@@ -230,9 +196,6 @@ class AttributeRewriter {
   }
 }
 
-/**
- * HTMLRewriter Handler to inject client interceptor script at top of <head>
- */
 class HeadInjector {
   constructor(private clientScript: string) {}
 
@@ -241,14 +204,11 @@ class HeadInjector {
   }
 }
 
-/**
- * Generates the client interception script
- */
 function generateClientScript(targetUrl: URL): string {
   return `
-<!-- Cloudflare Proxy Interceptor Runtime -->
+<!-- Shadow Proxy Runtime Interceptor -->
 <base href="${targetUrl.href}">
-<script data-cf-proxy="runtime">
+<script data-shadow-proxy="runtime">
 (function() {
   var targetUrl = ${JSON.stringify(targetUrl.href)};
   var targetOrigin = ${JSON.stringify(targetUrl.origin)};
@@ -279,9 +239,11 @@ function generateClientScript(targetUrl: URL): string {
     }
   }
 
-  // 1. Monkey-patch fetch
+  // 1. Monkey-patch fetch with credentials: 'include'
   var origFetch = window.fetch;
   window.fetch = function(resource, init) {
+    init = init || {};
+    init.credentials = 'include';
     if (typeof resource === 'string' || resource instanceof URL) {
       resource = resolveProxied(resource);
     } else if (resource && resource.url) {
@@ -293,24 +255,25 @@ function generateClientScript(targetUrl: URL): string {
     return origFetch.call(this, resource, init);
   };
 
-  // 2. Monkey-patch XMLHttpRequest
+  // 2. Monkey-patch XMLHttpRequest with withCredentials
   var origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url) {
     var args = Array.prototype.slice.call(arguments);
     if (url && typeof url === 'string') {
       args[1] = resolveProxied(url);
     }
+    this.withCredentials = true;
     return origOpen.apply(this, args);
   };
 
-  // 3. Monkey-patch WebSocket (graceful handler)
+  // 3. Monkey-patch WebSocket
   var OrigWebSocket = window.WebSocket;
   window.WebSocket = function(url, protocols) {
     try {
       if (protocols) return new OrigWebSocket(url, protocols);
       return new OrigWebSocket(url);
     } catch(err) {
-      console.warn('[Proxy] WebSocket intercepted:', url, err);
+      console.warn('[Shadow Proxy] WebSocket intercepted:', url, err);
       return {
         addEventListener: function(){},
         removeEventListener: function(){},
@@ -397,20 +360,18 @@ function generateClientScript(targetUrl: URL): string {
 `;
 }
 
-/**
- * Handles /proxy endpoint with pass-through streaming & HTMLRewriter
- */
 async function handleProxy(request: Request, env: Env): Promise<Response> {
   const requestUrl = new URL(request.url);
   const isHttps = requestUrl.protocol === 'https:';
 
-  // Authentication check
+  // 1. Verify Authentication
   if (!isAuthenticated(request, env)) {
     if (isTopLevelNavigation(request)) {
       return new Response(null, {
         status: 302,
         headers: {
           Location: `/login?redirect=${encodeURIComponent(requestUrl.pathname + requestUrl.search)}`,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
         },
       });
     }
@@ -429,7 +390,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Handle CORS preflight
+  // 2. Handle CORS preflight
   if (request.method === 'OPTIONS') {
     return new Response(null, {
       status: 204,
@@ -443,7 +404,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  // Extract target URL
+  // 3. Extract and parse Target URL
   const targetUrlStr = extractTargetUrl(requestUrl);
   if (!targetUrlStr) {
     return new Response(
@@ -474,7 +435,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Build clean upstream headers
+  // 4. Build upstream request headers
   const upstreamHeaders = new Headers();
   const disallowedClientHeaders = new Set([
     'host',
@@ -491,8 +452,8 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     'sec-fetch-mode',
     'sec-fetch-site',
     'sec-fetch-user',
-    'authorization',
-    'x-auth-token',
+    'origin',
+    'referer',
   ]);
 
   request.headers.forEach((value, key) => {
@@ -508,13 +469,27 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
         if (filteredCookie) {
           upstreamHeaders.set('Cookie', filteredCookie);
         }
+      } else if (lowerKey === 'authorization' || lowerKey === 'x-auth-token') {
+        // Only strip if it matches our shared proxy token
+        const expected = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
+        const clean = value.replace(/^Bearer\s+/i, '').trim();
+        if (expected && clean === expected) {
+          // our auth token, don't forward upstream
+        } else {
+          upstreamHeaders.set(key, value);
+        }
       } else {
         upstreamHeaders.set(key, value);
       }
     }
   });
 
-  // Preserve Range & If-Range headers for video/audio streaming (YouTube)
+  // Preserve Content-Type for POST/PUT requests (essential for YouTube /youtubei API)
+  if (request.headers.has('content-type')) {
+    upstreamHeaders.set('Content-Type', request.headers.get('content-type')!);
+  }
+
+  // Preserve Range headers for video/audio streaming (YouTube googlevideo)
   const rangeHeader = request.headers.get('Range');
   if (rangeHeader) {
     upstreamHeaders.set('Range', rangeHeader);
@@ -524,9 +499,10 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     upstreamHeaders.set('If-Range', ifRange);
   }
 
+  // Set proper Host, Origin, and Referer for target site
   upstreamHeaders.set('Host', targetUrl.host);
-  upstreamHeaders.set('Referer', targetUrl.href);
   upstreamHeaders.set('Origin', targetUrl.origin);
+  upstreamHeaders.set('Referer', targetUrl.origin + '/');
   if (!upstreamHeaders.has('User-Agent')) {
     upstreamHeaders.set(
       'User-Agent',
@@ -542,7 +518,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
       method: request.method,
       headers: upstreamHeaders,
       body: hasBody ? request.body : undefined,
-      redirect: 'manual', // Intercept 3xx redirects to rewrite Location
+      redirect: 'manual',
     });
   } catch (err: unknown) {
     const errorMessage = err instanceof Error ? err.message : String(err);
@@ -562,10 +538,10 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Build client response headers
+  // 5. Build client response headers
   const responseHeaders = new Headers(upstreamResponse.headers);
 
-  // 1. Strip restrictive security headers that prevent framing/script execution
+  // Strip restrictive security headers
   const headersToStrip = [
     'content-security-policy',
     'content-security-policy-report-only',
@@ -578,7 +554,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     responseHeaders.delete(header);
   }
 
-  // 2. Rewrite Location header to keep redirects inside /proxy
+  // Rewrite Location header for redirects
   const location = responseHeaders.get('location');
   if (location) {
     try {
@@ -588,16 +564,16 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
         `${requestUrl.origin}/proxy?url=${encodeURIComponent(resolvedRedirect)}`
       );
     } catch {
-      // Leave unresolvable location
+      // ignore
     }
   }
 
-  // 3. Add CORS headers so client-side Service Worker and fetch can read response
+  // CORS headers
   responseHeaders.set('Access-Control-Allow-Origin', '*');
   responseHeaders.set('Access-Control-Allow-Credentials', 'true');
   responseHeaders.set('Access-Control-Expose-Headers', '*');
 
-  // 4. Preserve Range & Accept-Ranges headers for video media
+  // Media Range headers
   if (upstreamResponse.headers.has('accept-ranges')) {
     responseHeaders.set('accept-ranges', upstreamResponse.headers.get('accept-ranges')!);
   }
@@ -605,7 +581,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     responseHeaders.set('content-range', upstreamResponse.headers.get('content-range')!);
   }
 
-  // 5. Preserve and optimize caching headers for static assets
+  // Cache headers for static assets
   const contentType = responseHeaders.get('content-type') || '';
   if (isStaticAsset(targetUrl.pathname, contentType)) {
     if (!responseHeaders.has('cache-control')) {
@@ -616,7 +592,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  // 6. Sliding session: refresh 1-hour cookie on top-level navigation
+  // Sliding 1-hour session renewal
   if (isTopLevelNavigation(request) && env.AUTH_TOKEN) {
     responseHeaders.set('Set-Cookie', buildSessionCookie(env.AUTH_TOKEN.trim(), isHttps));
   }
@@ -624,9 +600,9 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   responseHeaders.set('X-Proxied-Url', targetUrl.href);
   responseHeaders.set('X-Proxied-Origin', targetUrl.origin);
 
-  // 7. Streaming HTMLRewriter for text/html responses
+  // 6. Streaming HTMLRewriter for text/html responses
   if (contentType.includes('text/html') && upstreamResponse.body) {
-    responseHeaders.delete('content-length'); // Length changes after rewriting/injection
+    responseHeaders.delete('content-length');
 
     const clientScript = generateClientScript(targetUrl);
     const rewriter = new HTMLRewriter()
@@ -656,7 +632,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // Direct pass-through stream for non-HTML (video, audio, JS, CSS, images, etc.)
+  // Stream directly for non-HTML (JSON APIs, media ranges, images, scripts)
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
     statusText: upstreamResponse.statusText,
@@ -664,9 +640,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   });
 }
 
-/**
- * Handles authentication endpoints
- */
 async function handleAuth(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const isHttps = url.protocol === 'https:';
@@ -680,7 +653,7 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
       {
         headers: {
           'Content-Type': 'application/json',
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
         },
       }
     );
@@ -747,7 +720,7 @@ export default {
     const url = new URL(request.url);
     const isHttps = url.protocol === 'https:';
 
-    // 1. Dedicated login route (/login or /login.html)
+    // 1. Allowed Public Routes (login, auth API, public assets)
     if (url.pathname === '/login' || url.pathname === '/login.html') {
       if (env.ASSETS) {
         const loginReq = new Request(new URL('/login.html', request.url).href, request);
@@ -756,44 +729,60 @@ export default {
       return new Response('Login page not found', { status: 404 });
     }
 
-    // 2. Auth API endpoints
     if (url.pathname.startsWith('/api/auth')) {
       return handleAuth(request, env);
     }
 
-    // 3. /proxy endpoint
+    // 2. /proxy Route
     if (url.pathname === '/proxy' || url.pathname.startsWith('/proxy/')) {
       return handleProxy(request, env);
     }
 
-    // 4. Root / index.html access protection
+    // 3. Root / index.html Access Enforcement
     if (url.pathname === '/' || url.pathname === '/index.html') {
       if (!isAuthenticated(request, env)) {
         return new Response(null, {
           status: 302,
           headers: {
             Location: '/login',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
           },
         });
       }
 
-      // Refresh sliding 1-hour session on home page visit
+      // Serve index.html with sliding session renewal
       if (env.ASSETS) {
         const assetRes = await env.ASSETS.fetch(request);
+        const newHeaders = new Headers(assetRes.headers);
+        newHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         if (env.AUTH_TOKEN) {
-          const newHeaders = new Headers(assetRes.headers);
           newHeaders.set('Set-Cookie', buildSessionCookie(env.AUTH_TOKEN.trim(), isHttps));
-          return new Response(assetRes.body, {
-            status: assetRes.status,
-            statusText: assetRes.statusText,
-            headers: newHeaders,
-          });
         }
-        return assetRes;
+        return new Response(assetRes.body, {
+          status: assetRes.status,
+          statusText: assetRes.statusText,
+          headers: newHeaders,
+        });
       }
     }
 
-    // 5. Static assets fallback (sw.js, favicon.ico, etc.)
+    // 4. Static Assets & Other Routes
+    // If not authenticated and attempting to view non-public routes, redirect
+    if (!isAuthenticated(request, env)) {
+      if (url.pathname === '/favicon.ico' || url.pathname === '/sw.js') {
+        if (env.ASSETS) return env.ASSETS.fetch(request);
+      }
+      if (isTopLevelNavigation(request)) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: '/login',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+          },
+        });
+      }
+    }
+
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

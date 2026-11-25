@@ -1,16 +1,15 @@
 /**
- * Browser Service Worker (sw.js)
+ * Shadow Proxy - Browser Service Worker (sw.js)
  *
- * Intercepts network requests and rewrites relative and absolute URLs
- * to pass through the Cloudflare Worker `/proxy` endpoint.
- *
- * Resolves rogue root-relative requests (e.g. YouTube's `/s/player/...` or `/youtubei/...`)
- * against the active tab's proxied origin (tracked via client ID or Referer header).
+ * Intercepts GET, POST, PUT, DELETE requests and routes them through /proxy.
+ * - Captures root-relative requests (/youtubei/*, /s/*, /videoplayback)
+ * - Captures cross-origin requests (*.googlevideo.com, *.ytimg.com)
+ * - Always sends credentials: 'include' so cf_proxy_token cookie is attached
  */
 
-const SW_VERSION = 'v2.0.0';
+const SW_VERSION = 'v2.1.0';
 const clientTargetMap = new Map();
-let lastActiveTargetUrl = null;
+let lastActiveTargetUrl = 'https://www.youtube.com';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -20,7 +19,6 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-// Sync active target URL from window clients
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SET_TARGET_URL') {
     if (event.data.targetUrl) {
@@ -58,20 +56,35 @@ function extractTargetFromReferer(referer) {
   return null;
 }
 
+function buildFetchOptions(req) {
+  const options = {
+    method: req.method,
+    headers: req.headers,
+    credentials: 'include', // Guarantees cf_proxy_token session cookie is forwarded
+    mode: 'cors',
+  };
+
+  if (!['GET', 'HEAD'].includes(req.method)) {
+    options.body = req.body;
+    // @ts-ignore
+    options.duplex = 'half';
+  }
+
+  return options;
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const currentOrigin = self.location.origin;
 
-  // Let non-HTTP schemes pass through
   if (!req.url.startsWith('http://') && !req.url.startsWith('https://')) {
     return;
   }
 
   const reqUrl = new URL(req.url);
 
-  // CASE 1: Request is directed at our own origin
+  // CASE 1: Request made to current proxy origin
   if (reqUrl.origin === currentOrigin) {
-    // 1a. Standard local app files (/login, /index.html, /sw.js, /api/auth)
     if (isLocalAppRoute(reqUrl.pathname)) {
       if (reqUrl.pathname === '/proxy' || reqUrl.pathname.startsWith('/proxy/')) {
         let targetUrl = reqUrl.searchParams.get('url');
@@ -85,10 +98,10 @@ self.addEventListener('fetch', (event) => {
           if (event.resultingClientId) clientTargetMap.set(event.resultingClientId, targetUrl);
         }
       }
-      return; // Direct pass-through to edge worker
+      return; // Direct pass-through
     }
 
-    // 1b. Rogue root-relative requests (e.g. /s/player/..., /youtubei/..., /videoplayback, /api/stats/...)
+    // Rogue root-relative requests (e.g. /youtubei/v1/browse, /s/player/..., /videoplayback)
     event.respondWith(
       (async () => {
         let activeTarget = null;
@@ -99,7 +112,6 @@ self.addEventListener('fetch', (event) => {
           activeTarget = extractTargetFromReferer(req.headers.get('Referer'));
         }
         if (!activeTarget) {
-          // Check matching clients
           const allClients = await self.clients.matchAll();
           for (const client of allClients) {
             if (clientTargetMap.has(client.id)) {
@@ -112,35 +124,23 @@ self.addEventListener('fetch', (event) => {
           activeTarget = lastActiveTargetUrl;
         }
 
-        if (activeTarget) {
-          try {
-            const resolved = new URL(reqUrl.pathname + reqUrl.search, activeTarget).href;
-            const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
-            return fetch(new Request(proxiedUrl, req));
-          } catch (e) {
-            return fetch(req);
-          }
+        try {
+          const resolved = new URL(reqUrl.pathname + reqUrl.search, activeTarget).href;
+          const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
+          return fetch(new Request(proxiedUrl, buildFetchOptions(req)));
+        } catch (e) {
+          return fetch(req);
         }
-
-        return fetch(req);
       })()
     );
     return;
   }
 
-  // CASE 2: Cross-origin requests initiated by the proxied page (e.g. CDNs, googlevideo, APIs)
+  // CASE 2: Cross-origin requests (*.googlevideo.com, *.ytimg.com, *.youtube.com, etc.)
   event.respondWith(
     (async () => {
       const proxiedUrl = `${currentOrigin}/proxy?url=${encodeURIComponent(req.url)}`;
-      return fetch(
-        new Request(proxiedUrl, {
-          method: req.method,
-          headers: req.headers,
-          body: ['GET', 'HEAD'].includes(req.method) ? undefined : req.body,
-          mode: 'cors',
-          credentials: 'omit',
-        })
-      );
+      return fetch(new Request(proxiedUrl, buildFetchOptions(req)));
     })()
   );
 });
