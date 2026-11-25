@@ -1,0 +1,13 @@
+name = "cloudflare-proxy"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+
+# Cloudflare Workers Static Assets
+# Serves public/ directly from Cloudflare's CDN edge without consuming Worker compute
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+# Add non-sensitive environment variables here.
+# For production secrets (e.g. AUTH_TOKEN), use `npx wrangler secret put AUTH_TOKEN`

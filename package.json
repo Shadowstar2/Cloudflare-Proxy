@@ -1,0 +1,24 @@
+{
+  "name": "cloudflare-proxy",
+  "version": "1.0.0",
+  "description": "High-performance edge URL proxy with client-side Service Worker rewriting for Cloudflare Workers free tier",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "tsc --noEmit",
+    "deploy": "wrangler deploy"
+  },
+  "keywords": [
+    "cloudflare-workers",
+    "proxy",
+    "service-worker",
+    "edge"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241112.0",
+    "typescript": "^5.6.3",
+    "wrangler": "^3.88.0"
+  }
+}

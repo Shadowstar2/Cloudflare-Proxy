@@ -1,0 +1,4 @@
+# Example local development environment variables
+# Copy this file to .dev.vars for local testing with `npx wrangler dev`
+
+AUTH_TOKEN=secret123

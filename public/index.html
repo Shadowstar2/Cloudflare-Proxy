@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cloudflare Edge URL Proxy</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌐</text></svg>">
+  <style>
+    :root {
+      --bg: #090d16;
+      --card-bg: rgba(17, 24, 39, 0.75);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-focus: rgba(99, 102, 241, 0.5);
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --accent: #06b6d4;
+      --text-main: #f3f4f6;
+      --text-muted: #9ca3af;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.15) 0px, transparent 50%),
+        radial-gradient(at 100% 100%, rgba(6, 182, 212, 0.12) 0px, transparent 50%);
+      background-attachment: fixed;
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2.5rem 1rem;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 1.5rem;
+    }
+
+    /* Header */
+    .header {
+      text-align: center;
+      margin-bottom: 0.5rem;
+    }
+
+    .logo-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.85rem;
+      border-radius: 9999px;
+      background: rgba(99, 102, 241, 0.1);
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      color: #a5b4fc;
+      font-size: 0.85rem;
+      font-weight: 500;
+      margin-bottom: 0.85rem;
+    }
+
+    .title {
+      font-size: 2.5rem;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      background: linear-gradient(135deg, #ffffff 40%, #a5b4fc 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      margin-bottom: 0.5rem;
+    }
+
+    .subtitle {
+      color: var(--text-muted);
+      font-size: 1.05rem;
+      max-width: 600px;
+      margin: 0 auto;
+      line-height: 1.5;
+    }
+
+    /* Status Pills */
+    .status-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.75rem;
+      margin-top: 0.5rem;
+    }
+
+    .pill {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 6px;
+      background: rgba(17, 24, 39, 0.6);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .dot.online {
+      background: var(--success);
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.5);
+    }
+
+    .dot.warning {
+      background: var(--warning);
+      box-shadow: 0 0 8px rgba(245, 158, 11, 0.5);
+    }
+
+    /* Cards */
+    .card {
+      background: var(--card-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.3);
+      transition: border-color 0.2s ease;
+    }
+
+    .card:hover {
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .card-title {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin-bottom: 0.75rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    /* Form Inputs */
+    .input-group {
+      display: flex;
+      gap: 0.5rem;
+      position: relative;
+    }
+
+    input[type="text"],
+    input[type="password"] {
+      flex: 1;
+      padding: 0.85rem 1rem;
+      background: rgba(10, 15, 26, 0.8);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text-main);
+      font-size: 0.95rem;
+      outline: none;
+      transition: all 0.2s ease;
+    }
+
+    input[type="text"]:focus,
+    input[type="password"]:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+    }
+
+    .btn {
+      padding: 0.85rem 1.35rem;
+      background: var(--primary);
+      color: white;
+      border: none;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      transition: all 0.2s ease;
+    }
+
+    .btn:hover {
+      background: var(--primary-hover);
+      transform: translateY(-1px);
+    }
+
+    .btn:active {
+      transform: translateY(0);
+    }
+
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-main);
+    }
+
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    /* Quick Shortcuts */
+    .shortcuts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 1rem;
+    }
+
+    .chip {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.35rem 0.75rem;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+
+    .chip:hover {
+      background: rgba(99, 102, 241, 0.15);
+      border-color: rgba(99, 102, 241, 0.4);
+      color: #c7d2fe;
+    }
+
+    /* Notifications & Alert */
+    .alert {
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      margin-bottom: 1rem;
+      display: none;
+    }
+
+    .alert.info {
+      background: rgba(6, 182, 212, 0.15);
+      border: 1px solid rgba(6, 182, 212, 0.3);
+      color: #67e8f9;
+      display: block;
+    }
+
+    .alert.warning {
+      background: rgba(245, 158, 11, 0.15);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+      color: #fcd34d;
+      display: block;
+    }
+
+    .alert.success {
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      color: #6ee7b7;
+      display: block;
+    }
+
+    /* Architecture grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 1rem;
+    }
+
+    .feature-item {
+      padding: 1rem;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .feature-item h4 {
+      font-size: 0.9rem;
+      margin-bottom: 0.35rem;
+      color: #e0e7ff;
+    }
+
+    .feature-item p {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 2rem;
+      text-align: center;
+      font-size: 0.8rem;
+      color: #6b7280;
+    }
+
+    footer a {
+      color: #818cf8;
+      text-decoration: none;
+    }
+
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      20%, 60% { transform: translateX(-6px); }
+      40%, 80% { transform: translateX(6px); }
+    }
+
+    .shake {
+      animation: shake 0.4s ease;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    <!-- Header -->
+    <header class="header">
+      <div class="logo-badge">⚡ Cloudflare Workers Free Tier Ready</div>
+      <h1 class="title">Edge URL Proxy</h1>
+      <p class="subtitle">
+        Zero-memory streaming pass-through edge relay with client-side Service Worker URL rewriting.
+      </p>
+
+      <div class="status-bar">
+        <div class="pill">
+          <span class="dot online"></span>
+          <span>Edge Relay: Online</span>
+        </div>
+        <div class="pill" id="swStatusPill">
+          <span class="dot" id="swDot"></span>
+          <span id="swText">Service Worker: Initializing...</span>
+        </div>
+        <div class="pill" id="authStatusPill">
+          <span class="dot" id="authDot"></span>
+          <span id="authText">Auth: Checking...</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Alerts Container -->
+    <div id="alertBox" class="alert"></div>
+
+    <!-- Passphrase Card -->
+    <section class="card" id="authCard">
+      <div class="card-title">
+        <span>🔐 Access Passphrase</span>
+      </div>
+      <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.85rem;">
+        Authenticate with the shared secret configured in <code>AUTH_TOKEN</code>. A secure session cookie will be stored in your browser.
+      </p>
+      <form id="authForm" class="input-group" onsubmit="handleAuthSubmit(event)">
+        <input
+          type="password"
+          id="passphraseInput"
+          placeholder="Enter secret passphrase (e.g. secret123)..."
+          autocomplete="current-password"
+          required
+        />
+        <button type="submit" class="btn" id="authBtn">Unlock</button>
+      </form>
+    </section>
+
+    <!-- URL Proxy Input Card -->
+    <section class="card">
+      <div class="card-title">
+        <span>🌐 Open Proxied Site</span>
+      </div>
+      <form id="proxyForm" class="input-group" onsubmit="handleProxySubmit(event)">
+        <input
+          type="text"
+          id="urlInput"
+          placeholder="Enter web address (e.g. wikipedia.org) or search query..."
+          required
+        />
+        <button type="submit" class="btn" id="goBtn">
+          <span>Go</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+            <polyline points="12 5 19 12 12 19"></polyline>
+          </svg>
+        </button>
+      </form>
+
+      <div class="shortcuts">
+        <span style="font-size: 0.8rem; color: var(--text-muted); align-self: center;">Quick test:</span>
+        <button type="button" class="chip" onclick="launchProxy('https://en.wikipedia.org/wiki/Main_Page')">
+          📖 Wikipedia
+        </button>
+        <button type="button" class="chip" onclick="launchProxy('https://news.ycombinator.com')">
+          📰 Hacker News
+        </button>
+        <button type="button" class="chip" onclick="launchProxy('https://html.duckduckgo.com/html/')">
+          🦆 DuckDuckGo
+        </button>
+        <button type="button" class="chip" onclick="launchProxy('https://httpbin.org/get')">
+          📡 HTTPBin
+        </button>
+      </div>
+    </section>
+
+    <!-- Architecture & Limits Card -->
+    <section class="card">
+      <div class="card-title">
+        <span>⚡ Cloudflare Free Tier Optimization</span>
+      </div>
+      <div class="grid">
+        <div class="feature-item">
+          <h4>0-Memory Edge Streaming</h4>
+          <p>Streams <code>response.body</code> directly without buffering in Worker RAM, eliminating V8 heap pressure.</p>
+        </div>
+        <div class="feature-item">
+          <h4>Client-Side Rewriting</h4>
+          <p>The Service Worker intercepts fetch requests and injects <code>&lt;base&gt;</code> tags in the browser, keeping Worker CPU &lt; 10ms.</p>
+        </div>
+        <div class="feature-item">
+          <h4>Cache Preservation</h4>
+          <p>Forwards <code>ETag</code> &amp; <code>Cache-Control</code> for static media, preventing redundant Worker invocations within the 100k daily limit.</p>
+        </div>
+        <div class="feature-item">
+          <h4>Security Header Stripping</h4>
+          <p>Automatically strips restrictive CSP, Frame-Options, and COEP headers and rewrites 3xx Location redirects.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      Protected Edge Relay &bull; Cloudflare Workers &bull; TypeScript &amp; Service Workers
+    </footer>
+  </div>
+
+  <script>
+    let isSwActive = false;
+    let isAuthenticated = false;
+
+    const alertBox = document.getElementById('alertBox');
+    const authCard = document.getElementById('authCard');
+    const authDot = document.getElementById('authDot');
+    const authText = document.getElementById('authText');
+    const swDot = document.getElementById('swDot');
+    const swText = document.getElementById('swText');
+
+    function showAlert(message, type = 'info') {
+      alertBox.textContent = message;
+      alertBox.className = 'alert ' + type;
+    }
+
+    function hideAlert() {
+      alertBox.className = 'alert';
+      alertBox.textContent = '';
+    }
+
+    // 1. Register Browser Service Worker
+    async function registerServiceWorker() {
+      if (!('serviceWorker' in navigator)) {
+        swDot.className = 'dot warning';
+        swText.textContent = 'SW: Not Supported';
+        showAlert('Your browser does not support Service Workers. Some dynamic site rewriting may be limited.', 'warning');
+        return;
+      }
+
+      try {
+        const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        await navigator.serviceWorker.ready;
+        isSwActive = true;
+        swDot.className = 'dot online';
+        swText.textContent = 'Service Worker: Active';
+      } catch (err) {
+        console.error('Service Worker registration failed:', err);
+        swDot.className = 'dot warning';
+        swText.textContent = 'SW: Fallback Mode';
+      }
+    }
+
+    // 2. Check Auth Status from Edge
+    async function checkAuthStatus() {
+      try {
+        const res = await fetch('/api/auth/status');
+        if (res.ok) {
+          const data = await res.json();
+          if (!data.authRequired) {
+            authDot.className = 'dot online';
+            authText.textContent = 'Auth: Unrestricted';
+            authCard.style.display = 'none';
+            isAuthenticated = true;
+          } else if (data.authenticated) {
+            authDot.className = 'dot online';
+            authText.textContent = 'Auth: Unlocked';
+            isAuthenticated = true;
+            authCard.innerHTML = `
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span style="font-size:0.9rem; color:var(--success);">✓ Passphrase unlocked &amp; active</span>
+                <button type="button" class="btn btn-secondary" style="padding:0.4rem 0.8rem; font-size:0.8rem;" onclick="logout()">Lock</button>
+              </div>
+            `;
+          } else {
+            authDot.className = 'dot warning';
+            authText.textContent = 'Auth: Locked';
+            isAuthenticated = false;
+            // Check if user was redirected here due to auth error
+            const params = new URLSearchParams(window.location.search);
+            if (params.get('auth_required')) {
+              showAlert('Please enter the secret passphrase to access the proxy.', 'warning');
+              document.getElementById('passphraseInput').focus();
+              authCard.classList.add('shake');
+              setTimeout(() => authCard.classList.remove('shake'), 500);
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Failed to check auth status:', err);
+      }
+    }
+
+    // 3. Handle Passphrase Unlock Submit
+    async function handleAuthSubmit(e) {
+      e.preventDefault();
+      const input = document.getElementById('passphraseInput');
+      const token = input.value.trim();
+      if (!token) return;
+
+      const authBtn = document.getElementById('authBtn');
+      authBtn.disabled = true;
+      authBtn.textContent = 'Verifying...';
+
+      try {
+        const res = await fetch('/api/auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+
+        if (res.ok) {
+          showAlert('Passphrase accepted! Session unlocked.', 'success');
+          await checkAuthStatus();
+          setTimeout(hideAlert, 3000);
+        } else {
+          showAlert('Invalid passphrase. Please verify AUTH_TOKEN.', 'warning');
+          authCard.classList.add('shake');
+          setTimeout(() => authCard.classList.remove('shake'), 500);
+        }
+      } catch (err) {
+        showAlert('Network error communicating with auth endpoint.', 'warning');
+      } finally {
+        authBtn.disabled = false;
+        authBtn.textContent = 'Unlock';
+      }
+    }
+
+    // 4. Logout / Relock
+    async function logout() {
+      try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+        window.location.reload();
+      } catch (err) {
+        window.location.reload();
+      }
+    }
+
+    // 5. Open target site through proxy
+    function launchProxy(rawInput) {
+      let url = rawInput.trim();
+      if (!url) return;
+
+      // Check if it's a domain or URL
+      if (!/^https?:\/\//i.test(url)) {
+        if (url.includes('.') && !url.includes(' ')) {
+          url = 'https://' + url;
+        } else {
+          // Fallback to DuckDuckGo search query
+          url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(url);
+        }
+      }
+
+      const proxyUrl = '/proxy?url=' + encodeURIComponent(url);
+      window.location.href = proxyUrl;
+    }
+
+    function handleProxySubmit(e) {
+      e.preventDefault();
+      const input = document.getElementById('urlInput');
+      launchProxy(input.value);
+    }
+
+    // Initialize on load
+    window.addEventListener('DOMContentLoaded', () => {
+      registerServiceWorker();
+      checkAuthStatus();
+    });
+  </script>
+</body>
+</html>
