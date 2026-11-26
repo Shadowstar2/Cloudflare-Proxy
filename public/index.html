@@ -320,7 +320,7 @@
       }
 
       try {
-        await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' });
         await navigator.serviceWorker.ready;
         swDot.className = 'dot online';
         swText.textContent = 'Service Worker: Active';

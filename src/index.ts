@@ -214,6 +214,28 @@ class AttributeRewriter {
   }
 }
 
+class SecurityAttributeStripper {
+  element(element: Element) {
+    element.removeAttribute('integrity');
+    element.removeAttribute('nonce');
+    element.removeAttribute('crossorigin');
+  }
+}
+
+class StyleTagRewriter {
+  private content = '';
+  constructor(private baseUrl: string, private proxyOrigin: string) {}
+  text(chunk: Text) {
+    this.content += chunk.text;
+    if (chunk.lastInTextNode) {
+      chunk.replace(rewriteCssReferences(this.content, this.baseUrl, this.proxyOrigin));
+      this.content = '';
+    } else {
+      chunk.replace('');
+    }
+  }
+}
+
 class StyleAttributeRewriter {
   constructor(private baseUrl: string, private proxyOrigin: string) {}
   element(element: Element) {
@@ -239,18 +261,32 @@ class HeadInjector {
 }
 
 function generateClientScript(targetUrl: URL, baseHref: string): string {
-  return `<base href="${baseHref}">
-<script data-shadow-proxy="runtime">(function(){
+  return `<script data-shadow-proxy="runtime">(function(){
 var base=${JSON.stringify(baseHref)}, prefix=location.origin+'/proxy?url=', authToken=sessionStorage.getItem('shadowProxyToken')||'';
-function route(v,b){if(v==null)return v;var s=String(v).trim();if(!s||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(s)||s.indexOf(prefix)===0||s.indexOf('/proxy?url=')===0)return s;try{return prefix+encodeURIComponent(new URL(s,b||base).href)}catch(e){return s}}
+function route(value,baseUrl){if(value==null)return value;var raw=String(value).trim();if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw)||raw.indexOf(prefix)===0||raw.indexOf('/proxy?url=')===0)return raw;try{return prefix+encodeURIComponent(new URL(raw,baseUrl||base).href)}catch(e){return raw}}
+function routeSrcset(value){var out=[],i=0;while(i<value.length){while(i<value.length&&(value.charCodeAt(i)<=32||value[i]===','))i++;if(i>=value.length)break;var start=i,isData=value.slice(i,i+5).toLowerCase()==='data:';while(i<value.length&&value.charCodeAt(i)>32&&(isData||value[i]!==','))i++;var url=value.slice(start,i),descriptor='';if(value[i]===',')i++;else{while(i<value.length&&value.charCodeAt(i)<=32)i++;var d=i;while(i<value.length&&value[i]!==',')i++;descriptor=value.slice(d,i).trim();if(value[i]===',')i++}if(url)out.push(route(url)+(descriptor?' '+descriptor:''))}return out.join(', ')}
+function rewriteElement(el){
+  if(!el||el.nodeType!==1)return;
+  var tag=(el.tagName||'').toLowerCase();
+  if(tag==='style'){var css=el.textContent||'',nextCss=css.replace(/url\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi,function(_m,_q,url){return 'url("'+route(url).replace(/"/g,'%22')+'")'}).replace(/(@import\\s+)(['"])([^'"]+)\\2/gi,function(_m,prefix,quote,url){return prefix+quote+route(url)+quote});if(nextCss!==css)el.textContent=nextCss}
+  if(tag==='script'||tag==='link'||tag==='img'){el.removeAttribute('integrity');el.removeAttribute('nonce');el.removeAttribute('crossorigin')}
+  ['href','src','action','poster','data-src','data','srcset','imagesrcset'].forEach(function(name){
+    var value=el.getAttribute(name); if(!value)return;
+    var next=(name==='srcset'||name==='imagesrcset')?routeSrcset(value):route(value);
+    if(next!==value)el.setAttribute(name,next)
+  });
+  var style=el.getAttribute('style');if(style){var nextStyle=style.replace(/url\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi,function(_m,_q,url){return 'url("'+route(url).replace(/"/g,'%22')+'")'});if(nextStyle!==style)el.setAttribute('style',nextStyle)}
+}
 if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:${JSON.stringify(targetUrl.href)},baseHref:base,targetOrigin:${JSON.stringify(targetUrl.origin)}});
-document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||e.defaultPrevented||e.button!==0)return;var h=a.getAttribute('href');if(!h||/^(#|javascript:|mailto:|tel:)/i.test(h.trim()))return;var u=route(h);a.setAttribute('href',u);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();var t=(a.getAttribute('target')||'').toLowerCase();if(t==='_blank')window.open(u,'_blank');else window.location.href=u},true);
-document.addEventListener('auxclick',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(!h||/^(#|javascript:|mailto:|tel:)/i.test(h.trim()))return;var u=route(h);a.setAttribute('href',u);if(e.button===1){e.preventDefault();e.stopImmediatePropagation();window.open(u,'_blank')}},true);
-document.addEventListener('submit',function(e){var f=e.target;if(!f||!f.tagName||f.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=route(f.getAttribute('action')||base);if((f.method||'get').toLowerCase()==='get'){var raw=new URL(action,location.href).searchParams.get('url'),dest=new URL(raw||base);new FormData(f).forEach(function(v,k){if(typeof v==='string')dest.searchParams.append(k,v)});location.assign(prefix+encodeURIComponent(dest.href))}else{f.action=action;HTMLFormElement.prototype.submit.call(f)}},true);
-var o=window.open;window.open=function(u,n,f){return o.call(this,u?route(u):u,n,f)};
-['pushState','replaceState'].forEach(function(k){var old=history[k];history[k]=function(st,title,u){if(u){var absolute=new URL(u,base).href;base=absolute;u=route(absolute)}return old.call(this,st,title,u)}});
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented||e.button!==0)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=route(href,base);a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
+document.addEventListener('auxclick',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=route(href);a.setAttribute('href',destination);if(e.button===1){e.preventDefault();e.stopImmediatePropagation();window.open(destination,'_blank')}},true);
+document.addEventListener('submit',function(e){var f=e.target;if(!f||!f.tagName||f.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=route(f.getAttribute('action')||base);if((f.method||'get').toLowerCase()==='get'){var target=new URL(new URL(action,location.href).searchParams.get('url')||base);new FormData(f).forEach(function(v,k){if(typeof v==='string')target.searchParams.append(k,v)});window.location.href=prefix+encodeURIComponent(target.href)}else{f.action=action;HTMLFormElement.prototype.submit.call(f)}},true);
+var observer=new MutationObserver(function(records){records.forEach(function(record){if(record.type==='attributes'){rewriteElement(record.target);return}record.addedNodes.forEach(function(node){if(node.nodeType!==1)return;rewriteElement(node);node.querySelectorAll('a,area,base,link,script,img,iframe,form,video,audio,source,track,embed,object,[style]').forEach(rewriteElement)})})});
+observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['href','src','action','poster','data-src','data','srcset','imagesrcset','style','integrity','nonce','crossorigin']});
+var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?route(url):url,name,features)};
+['pushState','replaceState'].forEach(function(method){var original=history[method];history[method]=function(state,title,url){if(url){var absolute=new URL(url,base).href;base=absolute;url=route(absolute)}return original.call(this,state,title,url)}});
 var fetch0=window.fetch;window.fetch=function(input,init){var headers=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));if(authToken)headers.set('X-Shadow-Token',authToken);init=Object.assign({},init||{},{headers:headers,credentials:'include'});if(typeof input==='string'||input instanceof URL)input=route(input);else if(input&&input.url)input=new Request(route(input.url),input);return fetch0.call(this,input,init)};
-var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=route(u);var result=xo.apply(this,a);if(authToken)this.setRequestHeader('X-Shadow-Token',authToken);return result};
+var xhr0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);args[1]=route(url);var result=xhr0.apply(this,args);if(authToken)this.setRequestHeader('X-Shadow-Token',authToken);return result};
 })();</script>`;
 }
 
@@ -583,24 +619,34 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     upstreamHeaders.set('If-Range', ifRange);
   }
 
-  // Set Host, Origin, and Referer matching target origin
-  upstreamHeaders.set('Origin', targetUrl.origin);
-  upstreamHeaders.set('Referer', targetUrl.href);
+  const hostname = targetUrl.hostname.toLowerCase();
+  const isYouTubeMediaHost =
+    hostname === 'youtube.com' ||
+    hostname.endsWith('.youtube.com') ||
+    hostname === 'youtu.be' ||
+    hostname.endsWith('.youtu.be') ||
+    hostname.endsWith('.ytimg.com') ||
+    hostname.endsWith('.googlevideo.com');
+  upstreamHeaders.set('Origin', isYouTubeMediaHost ? 'https://www.youtube.com' : targetUrl.origin);
+  upstreamHeaders.set('Referer', isYouTubeMediaHost ? 'https://www.youtube.com/' : targetUrl.href);
   upstreamHeaders.set(
-      'User-Agent',
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+    'User-Agent',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
   );
+  if (isYouTubeMediaHost) upstreamHeaders.set('Accept-Language', 'en-US,en;q=0.9');
 
   const hasBody = !['GET', 'HEAD'].includes(request.method);
 
   let upstreamResponse: Response;
   try {
-    upstreamResponse = await fetch(targetUrl.href, {
+    const upstreamInit: RequestInit & { duplex?: 'half' } = {
       method: request.method,
       headers: upstreamHeaders,
       body: hasBody ? request.body : undefined,
-      redirect: 'manual', // intercept 3xx redirects so Location is rewritten
-    });
+      redirect: 'manual',
+    };
+    if (hasBody) upstreamInit.duplex = 'half';
+    upstreamResponse = await fetch(targetUrl.href, upstreamInit);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     if (isNav) {
@@ -673,11 +719,13 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     responseHeaders.delete(header);
   }
 
-  // Rewrite Location redirect headers (preserving trailing slashes)
+  const finalTargetUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : targetUrl;
+
+  // Rewrite every upstream redirect target back through the proxy.
   const location = responseHeaders.get('location');
   if (location) {
     try {
-      const resolvedRedirect = new URL(location, targetUrl.href).href;
+      const resolvedRedirect = new URL(location, finalTargetUrl.href).href;
       responseHeaders.set(
         'Location',
         `${requestUrl.origin}/proxy?url=${encodeURIComponent(resolvedRedirect)}`
@@ -709,7 +757,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     responseHeaders.append('Set-Cookie', cookieHeader);
   }
 
-  const finalTargetUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : targetUrl;
   const baseHref = finalTargetUrl.href;
   responseHeaders.set('X-Proxied-Url', finalTargetUrl.href);
   responseHeaders.set('X-Proxied-Base', baseHref);
@@ -722,27 +769,19 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     const clientScript = generateClientScript(finalTargetUrl, baseHref);
     const rewriter = new HTMLRewriter()
       .on('head', new HeadInjector(clientScript))
-      .on('a', new AttributeRewriter('href', baseHref, requestUrl.origin))
-      .on('link', new AttributeRewriter('href', baseHref, requestUrl.origin))
-      .on('area', new AttributeRewriter('href', baseHref, requestUrl.origin))
-      .on('base', new AttributeRewriter('href', baseHref, requestUrl.origin))
-      .on('script', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('img', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('img', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
-      .on('img', new AttributeRewriter('data', baseHref, requestUrl.origin))
-      .on('iframe', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('iframe', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
-      .on('form', new AttributeRewriter('action', baseHref, requestUrl.origin))
-      .on('video', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('video', new AttributeRewriter('poster', baseHref, requestUrl.origin))
-      .on('audio', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('source', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('source', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
-      .on('track', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('embed', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('object', new AttributeRewriter('data', baseHref, requestUrl.origin))
-      .on('link', new AttributeRewriter('imagesrcset', baseHref, requestUrl.origin, true))
-      .on('[style]', new StyleAttributeRewriter(baseHref, requestUrl.origin));
+      .on('[href]', new AttributeRewriter('href', baseHref, requestUrl.origin))
+      .on('[src]', new AttributeRewriter('src', baseHref, requestUrl.origin))
+      .on('[action]', new AttributeRewriter('action', baseHref, requestUrl.origin))
+      .on('[poster]', new AttributeRewriter('poster', baseHref, requestUrl.origin))
+      .on('[data-src]', new AttributeRewriter('data-src', baseHref, requestUrl.origin))
+      .on('[data]', new AttributeRewriter('data', baseHref, requestUrl.origin))
+      .on('[srcset]', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
+      .on('[imagesrcset]', new AttributeRewriter('imagesrcset', baseHref, requestUrl.origin, true))
+      .on('[style]', new StyleAttributeRewriter(baseHref, requestUrl.origin))
+      .on('style', new StyleTagRewriter(baseHref, requestUrl.origin))
+      .on('script', new SecurityAttributeStripper())
+      .on('link', new SecurityAttributeStripper())
+      .on('img', new SecurityAttributeStripper());
 
     return rewriter.transform(
       new Response(upstreamResponse.body, {
