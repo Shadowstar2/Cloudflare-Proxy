@@ -56,15 +56,15 @@ function isLocalPath(pathname) {
 }
 
 function getActiveTarget(event, request) {
-  if (event.clientId && activeTargetByClient.has(event.clientId)) {
-    try { return new URL(unwrapTargetUrl(activeTargetByClient.get(event.clientId), self.location.origin)); } catch {}
-  }
   try {
     const referrer = new URL(request.headers.get('Referer') || '');
     const queryTarget = referrer.searchParams.get('url');
     if (queryTarget) return new URL(unwrapTargetUrl(queryTarget, self.location.origin));
     if (isProxyPath(referrer.pathname)) return new URL(unwrapTargetUrl(referrer.pathname + referrer.search, self.location.origin));
   } catch {}
+  if (event.clientId && activeTargetByClient.has(event.clientId)) {
+    try { return new URL(unwrapTargetUrl(activeTargetByClient.get(event.clientId), self.location.origin)); } catch {}
+  }
   return null;
 }
 

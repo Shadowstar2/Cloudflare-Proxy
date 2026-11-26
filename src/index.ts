@@ -79,7 +79,7 @@ function parseCookies(header: string | null): Record<string, string> {
   return cookies;
 }
 
-function preserveProxyCookies(headers: Headers): void {
+function preserveProxyCookies(headers: Headers, targetHost: string): void {
   const cookieHeaders = headers as Headers & { getSetCookie?: () => string[] };
   const values = typeof cookieHeaders.getSetCookie === 'function'
     ? cookieHeaders.getSetCookie()
@@ -88,9 +88,32 @@ function preserveProxyCookies(headers: Headers): void {
 
   headers.delete('set-cookie');
   for (const value of values) {
-    // A host-only cookie on the proxy origin keeps upstream session cookies usable here.
-    headers.append('Set-Cookie', value.replace(/;\s*domain\s*=\s*[^;]*/ig, ''));
+    const pair = value.split(';', 1)[0];
+    const separator = pair.indexOf('=');
+    if (separator <= 0) continue;
+    const name = pair.slice(0, separator).trim();
+    const cookieValue = pair.slice(separator + 1).trim();
+    const attributes = value.split(';').slice(1).map((attribute) => attribute.trim()).filter((attribute) =>
+      attribute && !/^domain\s*=/i.test(attribute) && !/^path\s*=/i.test(attribute) &&
+      !/^secure$/i.test(attribute) && !/^samesite\s*=/i.test(attribute)
+    );
+    const prefix = `__sp_${targetHost}_`;
+    headers.append('Set-Cookie', `${prefix}${name}=${cookieValue}; ${[...attributes, 'Path=/', 'SameSite=Lax'].join('; ')}`);
   }
+}
+
+function upstreamCookieHeader(header: string, targetHost: string): string {
+  const cookies = parseCookies(header);
+  const labels = targetHost.toLowerCase().split('.');
+  const parentHost = labels.length > 2 ? labels.slice(-2).join('.') : '';
+  const prefixes = [`__sp_${targetHost.toLowerCase()}_`, ...(parentHost ? [`__sp_${parentHost}_`] : [])];
+  const forwarded: string[] = [];
+  for (const [name, value] of Object.entries(cookies)) {
+    if (name === 'cf_proxy_token' || name === 'auth_token') continue;
+    const prefix = prefixes.find((candidate) => name.startsWith(candidate));
+    if (prefix) forwarded.push(`${name.slice(prefix.length)}=${encodeURIComponent(value)}`);
+  }
+  return forwarded.join('; ');
 }
 
 function isTopLevelNavigation(request: Request): boolean {
@@ -551,10 +574,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     const name = key.toLowerCase();
     if (blockedHeaders.has(name)) return;
     if (name === 'cookie') {
-      const cookies = parseCookies(value);
-      delete cookies.cf_proxy_token;
-      delete cookies.auth_token;
-      const filtered = Object.entries(cookies).map(([cookieName, cookieValue]) => `${cookieName}=${encodeURIComponent(cookieValue)}`).join('; ');
+      const filtered = upstreamCookieHeader(value, targetUrl.hostname);
       if (filtered) upstreamHeaders.set('Cookie', filtered);
       return;
     }
@@ -566,9 +586,10 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   });
 
   const isYouTubeHost = /(^|\.)(youtube\.com|youtu\.be|ytimg\.com|googlevideo\.com)$/i.test(targetUrl.hostname);
+  const isDuckDuckGoHost = /(^|\.)duckduckgo\.com$/i.test(targetUrl.hostname);
   const isCaptchaHost = /(^|\.)(challenges\.cloudflare\.com|google\.com|gstatic\.com|hcaptcha\.com|newassets\.hcaptcha\.com)$/i.test(targetUrl.hostname);
-  const parentTarget = isCaptchaHost ? getRefererTarget(request) : null;
-  upstreamHeaders.set('Origin', isYouTubeHost ? 'https://www.youtube.com' : parentTarget?.origin || targetUrl.origin);
+  const parentTarget = isCaptchaHost || isDuckDuckGoHost ? getRefererTarget(request) : null;
+  upstreamHeaders.set('Origin', isYouTubeHost ? 'https://www.youtube.com' : isDuckDuckGoHost ? 'https://duckduckgo.com' : parentTarget?.origin || targetUrl.origin);
   upstreamHeaders.set('Referer', isYouTubeHost ? 'https://www.youtube.com/' : parentTarget?.href || targetUrl.href);
   upstreamHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
   if (isYouTubeHost) upstreamHeaders.set('Accept-Language', 'en-US,en;q=0.9');
@@ -608,7 +629,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   const headers = new Headers(upstreamResponse.headers);
-  preserveProxyCookies(headers);
+  preserveProxyCookies(headers, targetUrl.hostname);
   for (const name of [
     'content-security-policy', 'content-security-policy-report-only', 'x-frame-options',
     'cross-origin-embedder-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy',
