@@ -28,6 +28,13 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         const inputUrl = input instanceof Request
           ? new URL(input.url)
           : new URL(input.toString(), context.request.url);
+        const staticPaths = new Set([
+          '/', '/index.html', '/login.html', '/tos.html', '/changelog.html', '/sw.js', '/favicon.ico',
+        ]);
+        if (!staticPaths.has(inputUrl.pathname)) {
+          return new Response('Not Found', { status: 404 });
+        }
+
         const requestInit: RequestInit = { ...(init || {}), redirect: 'manual' };
         const req = input instanceof Request
           ? new Request(input, requestInit)
@@ -76,8 +83,12 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     },
   };
 
+  const requestUrl = new URL(context.request.url);
+  requestUrl.pathname = requestUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
+  const req = new Request(requestUrl, context.request);
+
   return worker.fetch(
-    context.request,
+    req,
     envWithAssets,
     context as unknown as ExecutionContext
   );
