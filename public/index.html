@@ -279,10 +279,10 @@
       right: 0;
       z-index: 60;
       min-height: 56px;
-      display: grid;
-      grid-template-columns: 1fr minmax(0, 820px) 1fr;
+      display: flex;
+      justify-content: center;
       align-items: center;
-      padding: 0.65rem 1rem;
+      padding: 0.65rem 3rem;
       color: #fff;
       text-align: center;
       background: linear-gradient(90deg, #3939FF 0%, #782AD4 100%);
@@ -294,11 +294,12 @@
 
     .announcement-banner[hidden] { display: none; }
     .announcement-banner.is-visible { opacity: 1; transform: translateY(0); }
-    .announcement-message { grid-column: 2; margin: 0; line-height: 1.45; }
+    .announcement-message { width: 100%; text-align: center; margin: 0; line-height: 1.45; }
     .announcement-message a { margin-left: 0.35rem; color: #fff; font-weight: 800; text-decoration: underline; text-underline-offset: 2px; }
     .announcement-dismiss {
-      grid-column: 3;
-      justify-self: end;
+      position: absolute;
+      right: 0.75rem;
+      top: 50%;
       width: 34px;
       height: 34px;
       border: 1px solid rgba(255, 255, 255, 0.65);
@@ -308,15 +309,14 @@
       font-size: 1.35rem;
       line-height: 1;
       cursor: pointer;
+      transform: translateY(-50%);
       transition: background 150ms ease, transform 150ms ease;
     }
-    .announcement-dismiss:hover { background: rgba(255, 255, 255, 0.28); transform: scale(1.06); }
+    .announcement-dismiss:hover { background: rgba(255, 255, 255, 0.28); transform: translateY(-50%) scale(1.06); }
     body.announcement-visible { padding-top: calc(2rem + var(--announcement-height, 0px)); }
 
     @media (max-width: 620px) {
-      .announcement-banner { grid-template-columns: minmax(0, 1fr) 38px; gap: 0.5rem; padding: 0.65rem 0.75rem; }
-      .announcement-message { grid-column: 1; }
-      .announcement-dismiss { grid-column: 2; }
+      .announcement-banner { padding: 0.65rem 3rem; }
     }
     @media (prefers-reduced-motion: reduce) {
       .announcement-banner, .announcement-dismiss, body.announcement-visible { transition: none; }
@@ -325,10 +325,10 @@
 </head>
 <body>
 
-  <div id="announcementBanner" class="announcement-banner" role="status" hidden>
+  <aside id="announcementBanner" class="announcement-banner" role="status" hidden>
     <p class="announcement-message"><span id="announcementMessage"></span><a id="announcementLink" href="/tos"></a></p>
     <button id="announcementDismiss" class="announcement-dismiss" type="button" aria-label="Dismiss announcement">×</button>
-  </div>
+  </aside>
 
   <div class="container">
     <header class="header">
