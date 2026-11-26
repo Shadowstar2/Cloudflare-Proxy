@@ -79,6 +79,20 @@ function parseCookies(header: string | null): Record<string, string> {
   return cookies;
 }
 
+function preserveProxyCookies(headers: Headers): void {
+  const cookieHeaders = headers as Headers & { getSetCookie?: () => string[] };
+  const values = typeof cookieHeaders.getSetCookie === 'function'
+    ? cookieHeaders.getSetCookie()
+    : (headers.get('set-cookie') || '').split(/,\s*(?=[^;,=\s]+=)/).filter(Boolean);
+  if (!values.length) return;
+
+  headers.delete('set-cookie');
+  for (const value of values) {
+    // A host-only cookie on the proxy origin keeps upstream session cookies usable here.
+    headers.append('Set-Cookie', value.replace(/;\s*domain\s*=\s*[^;]*/ig, ''));
+  }
+}
+
 function isTopLevelNavigation(request: Request): boolean {
   if (request.method !== 'GET') return false;
   const mode = request.headers.get('Sec-Fetch-Mode');
@@ -550,8 +564,10 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   });
 
   const isYouTubeHost = /(^|\.)(youtube\.com|youtu\.be|ytimg\.com|googlevideo\.com)$/i.test(targetUrl.hostname);
-  upstreamHeaders.set('Origin', isYouTubeHost ? 'https://www.youtube.com' : targetUrl.origin);
-  upstreamHeaders.set('Referer', isYouTubeHost ? 'https://www.youtube.com/' : targetUrl.href);
+  const isCaptchaHost = /(^|\.)(challenges\.cloudflare\.com|google\.com|gstatic\.com|hcaptcha\.com|newassets\.hcaptcha\.com)$/i.test(targetUrl.hostname);
+  const parentTarget = isCaptchaHost ? getRefererTarget(request) : null;
+  upstreamHeaders.set('Origin', isYouTubeHost ? 'https://www.youtube.com' : parentTarget?.origin || targetUrl.origin);
+  upstreamHeaders.set('Referer', isYouTubeHost ? 'https://www.youtube.com/' : parentTarget?.href || targetUrl.href);
   upstreamHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
   if (isYouTubeHost) upstreamHeaders.set('Accept-Language', 'en-US,en;q=0.9');
 
@@ -590,6 +606,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   const headers = new Headers(upstreamResponse.headers);
+  preserveProxyCookies(headers);
   for (const name of [
     'content-security-policy', 'content-security-policy-report-only', 'x-frame-options',
     'cross-origin-embedder-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy',

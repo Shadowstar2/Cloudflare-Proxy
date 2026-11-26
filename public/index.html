@@ -51,6 +51,9 @@
     /* Header */
     .header {
       text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
     }
 
     .logo-badge {
@@ -299,7 +302,7 @@
         <input
           type="text"
           id="urlInput"
-          placeholder="Enter web address (e.g. orteil.dashnet.org/cookieclicker, youtube.com) or search..."
+          placeholder="Enter web address (e.g. wikipedia.org, youtube.com) or search..."
           autofocus
           required
         />
@@ -311,11 +314,9 @@
       <div class="shortcuts">
         <span style="font-size: 0.8rem; color: var(--text-muted); align-self: center;">Quick Links:</span>
         <button type="button" class="chip" onclick="launchProxy('https://duckduckgo.com')">🦆 DuckDuckGo</button>
-        <button type="button" class="chip" onclick="launchProxy('https://www.google.com')">🔎 Google</button>
         <button type="button" class="chip" onclick="launchProxy('https://www.youtube.com')">▶️ YouTube</button>
         <button type="button" class="chip" onclick="launchProxy('https://www.wikipedia.org')">📖 Wikipedia</button>
         <button type="button" class="chip" onclick="launchProxy('https://github.com')">🐙 GitHub</button>
-        <button type="button" class="chip" onclick="launchProxy('https://orteil.dashnet.org/cookieclicker/')">🍪 Cookie Clicker</button>
         <button type="button" class="chip" onclick="launchProxy('https://old.reddit.com')">💬 Reddit</button>
       </div>
     </section>
@@ -349,18 +350,33 @@
     }
 
     function launchProxy(rawInput) {
-      let url = rawInput.trim();
-      if (!url) return;
+      const input = rawInput.trim();
+      if (!input) return;
 
-      if (!/^https?:\/\//i.test(url)) {
-        if (url.includes('.') && !url.includes(' ')) {
-          url = 'https://' + url;
-        } else {
-          url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(url);
+      let target;
+      try {
+        const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input);
+        const candidate = new URL(hasScheme ? input : 'https://' + input);
+        const hostname = candidate.hostname.toLowerCase();
+        const labels = hostname.split('.');
+        const tld = labels[labels.length - 1] || '';
+        const validTld = /^[a-z]{2,63}$/.test(tld) || /^xn--[a-z0-9-]{2,59}$/.test(tld);
+        const validDomain = labels.length >= 2 && labels.every((label) =>
+          label.length > 0 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label)
+        ) && validTld;
+
+        if (validDomain && (candidate.protocol === 'http:' || candidate.protocol === 'https:')) {
+          candidate.protocol = 'https:';
+          target = candidate.href;
         }
+      } catch {
+        // Inputs that are not valid web addresses are searched below.
       }
 
-      window.location.href = '/proxy?url=' + encodeURIComponent(url);
+      if (!target) {
+        target = 'https://duckduckgo.com/?q=' + encodeURIComponent(input);
+      }
+      window.location.href = '/proxy/' + target;
     }
 
     function handleProxySubmit(e) {
