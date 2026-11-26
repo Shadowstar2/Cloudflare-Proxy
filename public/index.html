@@ -76,6 +76,31 @@
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       margin-bottom: 0.5rem;
+      position: relative;
+      display: inline-block;
+    }
+
+    .title::after {
+      content: attr(data-text);
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.75) 49%, rgba(255, 255, 255, 0.2) 53%, transparent 67%);
+      background-size: 230% 100%;
+      background-position: 130% 0;
+      background-clip: text;
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      animation: titleSparkle 5.5s ease-in-out infinite;
+      pointer-events: none;
+    }
+
+    @keyframes titleSparkle {
+      0%, 62% { background-position: 130% 0; }
+      100% { background-position: -130% 0; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .title::after { animation: none; }
     }
 
     .subtitle {
@@ -244,7 +269,7 @@
   <div class="container">
     <header class="header">
       <div class="logo-badge">⚡ Shadow Proxy &bull; Edge Relay</div>
-      <h1 class="title">Shadow Proxy</h1>
+      <h1 class="title" data-text="Shadow Proxy">Shadow Proxy</h1>
       <p class="subtitle">
         Fast, private edge relay with client-side Service Worker interception.
       </p>
@@ -284,22 +309,14 @@
       </form>
 
       <div class="shortcuts">
-        <span style="font-size: 0.8rem; color: var(--text-muted); align-self: center;">Quick test:</span>
-        <button type="button" class="chip" onclick="launchProxy('https://orteil.dashnet.org/cookieclicker/')">
-          🍪 Cookie Clicker
-        </button>
-        <button type="button" class="chip" onclick="launchProxy('https://www.youtube.com')">
-          ▶️ YouTube
-        </button>
-        <button type="button" class="chip" onclick="launchProxy('https://en.wikipedia.org/wiki/Main_Page')">
-          📖 Wikipedia
-        </button>
-        <button type="button" class="chip" onclick="launchProxy('https://news.ycombinator.com')">
-          📰 Hacker News
-        </button>
-        <button type="button" class="chip" onclick="launchProxy('https://html.duckduckgo.com/html/')">
-          🦆 DuckDuckGo
-        </button>
+        <span style="font-size: 0.8rem; color: var(--text-muted); align-self: center;">Quick Links:</span>
+        <button type="button" class="chip" onclick="launchProxy('https://duckduckgo.com')">🦆 DuckDuckGo</button>
+        <button type="button" class="chip" onclick="launchProxy('https://www.google.com')">🔎 Google</button>
+        <button type="button" class="chip" onclick="launchProxy('https://www.youtube.com')">▶️ YouTube</button>
+        <button type="button" class="chip" onclick="launchProxy('https://www.wikipedia.org')">📖 Wikipedia</button>
+        <button type="button" class="chip" onclick="launchProxy('https://github.com')">🐙 GitHub</button>
+        <button type="button" class="chip" onclick="launchProxy('https://orteil.dashnet.org/cookieclicker/')">🍪 Cookie Clicker</button>
+        <button type="button" class="chip" onclick="launchProxy('https://old.reddit.com')">💬 Reddit</button>
       </div>
     </section>
 

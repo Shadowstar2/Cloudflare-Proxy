@@ -18,6 +18,35 @@ self.addEventListener('message', (event) => {
   }
 });
 
+function unwrapTargetUrl(rawPath, proxyOrigin) {
+  let value = String(rawPath || '').trim();
+  for (let pass = 0; pass < 16; pass++) {
+    const before = value;
+    value = value.replace(/^(https?):\/(?!\/)/i, '$1://').replace(/^(https?):\/{3,}/i, '$1://');
+    const absolutePrefix = proxyOrigin + '/proxy/';
+    if (value.startsWith(absolutePrefix)) value = value.slice(absolutePrefix.length);
+    else if (value.startsWith('/proxy/')) value = value.slice('/proxy/'.length);
+    else if (value.startsWith('/proxy?url=')) {
+      try { value = new URL(value, proxyOrigin).searchParams.get('url') || value; } catch {}
+    } else if (value.startsWith(proxyOrigin + '/proxy?')) {
+      try { value = new URL(value).searchParams.get('url') || value; } catch {}
+    }
+    if (!/^https?:\/\//i.test(value) && /%3a|%2f/i.test(value)) {
+      try { value = decodeURIComponent(value); } catch {}
+    }
+    const nestedProxy = value.lastIndexOf('/proxy/http');
+    if (nestedProxy >= 0) value = value.slice(nestedProxy + '/proxy/'.length);
+    else {
+      const lastProxy = value.lastIndexOf('/proxy/');
+      const lastHttp = Math.max(value.lastIndexOf('https://'), value.lastIndexOf('http://'));
+      if (lastProxy >= 0 && lastHttp > lastProxy) value = value.slice(lastHttp);
+    }
+    value = value.replace(/^(https?):\/(?!\/)/i, '$1://');
+    if (value === before) break;
+  }
+  return value;
+}
+
 function isProxyPath(pathname) {
   return pathname.startsWith('/proxy/');
 }
@@ -28,19 +57,20 @@ function isLocalPath(pathname) {
 
 function getActiveTarget(event, request) {
   if (event.clientId && activeTargetByClient.has(event.clientId)) {
-    try { return new URL(activeTargetByClient.get(event.clientId)); } catch {}
+    try { return new URL(unwrapTargetUrl(activeTargetByClient.get(event.clientId), self.location.origin)); } catch {}
   }
   try {
     const referrer = new URL(request.headers.get('Referer') || '');
     const queryTarget = referrer.searchParams.get('url');
-    if (queryTarget) return new URL(queryTarget);
-    if (isProxyPath(referrer.pathname)) return new URL(referrer.pathname.slice('/proxy/'.length) + referrer.search);
+    if (queryTarget) return new URL(unwrapTargetUrl(queryTarget, self.location.origin));
+    if (isProxyPath(referrer.pathname)) return new URL(unwrapTargetUrl(referrer.pathname + referrer.search, self.location.origin));
   } catch {}
   return null;
 }
 
 function pathForProxy(target) {
-  return new URL('/proxy/' + target.href, self.location.origin).href;
+  const unwrapped = new URL(unwrapTargetUrl(target.href, self.location.origin));
+  return new URL('/proxy/' + unwrapped.href, self.location.origin).href;
 }
 
 function proxyRequestOptions(request) {
