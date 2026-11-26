@@ -252,6 +252,8 @@ function rewriteCssReferences(css: string, baseUrl: string, proxyOrigin: string)
 class InlineStyleRewriter {
   constructor(private readonly baseUrl: string, private readonly proxyOrigin: string) {}
   element(element: Element) {
+    // Preserve sizing and layout styles on embedded media and SVG containers.
+    if (['picture', 'source', 'svg', 'iframe'].includes(element.tagName.toLowerCase())) return;
     const value = element.getAttribute('style');
     if (value) element.setAttribute('style', rewriteCssReferences(value, this.baseUrl, this.proxyOrigin));
   }
