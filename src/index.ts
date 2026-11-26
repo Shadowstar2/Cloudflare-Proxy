@@ -820,12 +820,25 @@ export default {
 
     // 1. Allowed Public Routes (login, auth API, public favicon)
     if (url.pathname === '/login' || url.pathname === '/login.html') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+      }
       if (env.ASSETS) {
-        const loginReq = new Request(new URL('/login.html', request.url).href, request);
+        const loginAssetUrl = new URL('/login.html', request.url);
+        const loginReq = new Request(loginAssetUrl, {
+          method: request.method,
+          headers: request.headers,
+          redirect: 'manual',
+        });
         const loginResponse = await env.ASSETS.fetch(loginReq);
         const loginHeaders = new Headers(loginResponse.headers);
         loginHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-        return new Response(loginResponse.body, { status: loginResponse.status, statusText: loginResponse.statusText, headers: loginHeaders });
+        // Never leak a Static Assets clean-URL redirect to the browser.
+        loginHeaders.delete('Location');
+        return new Response(loginResponse.body, {
+          status: 200,
+          headers: loginHeaders,
+        });
       }
       return new Response('Login page not found', { status: 404 });
     }
@@ -868,7 +881,9 @@ export default {
     // 4. Authenticated Root Access (index.html) with sliding session renewal
     if (url.pathname === '/' || url.pathname === '/index.html') {
       if (env.ASSETS) {
-        const assetRes = await env.ASSETS.fetch(request);
+        const dashboardUrl = new URL('/index.html', request.url);
+        const dashboardRequest = new Request(dashboardUrl, request);
+        const assetRes = await env.ASSETS.fetch(dashboardRequest);
         const newHeaders = new Headers(assetRes.headers);
         newHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         if (env.AUTH_TOKEN) {
