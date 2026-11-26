@@ -4,7 +4,8 @@
  */
 const activeTargetByClient = new Map();
 const LOCAL_PATHS = new Set([
-  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/sw.js', '/favicon.ico'
+  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/tos', '/tos.html',
+  '/changelog', '/changelog.html', '/sw.js', '/favicon.ico'
 ]);
 
 self.addEventListener('install', () => self.skipWaiting());

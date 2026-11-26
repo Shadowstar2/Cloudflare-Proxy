@@ -706,7 +706,14 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 }
 
 const LOCAL_PATHS = new Set([
-  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/api/auth', '/sw.js', '/proxy',
+  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/tos', '/tos.html',
+  '/changelog', '/changelog.html', '/api/auth', '/sw.js', '/proxy',
+]);
+const PUBLIC_DOCUMENTS = new Map([
+  ['/tos', '/tos.html'],
+  ['/tos.html', '/tos.html'],
+  ['/changelog', '/changelog.html'],
+  ['/changelog.html', '/changelog.html'],
 ]);
 function getRefererTarget(request: Request): URL | null {
   try {
@@ -793,6 +800,29 @@ export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === 'https:';
+
+    const publicDocument = PUBLIC_DOCUMENTS.get(url.pathname);
+    if (publicDocument) {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+      }
+      if (!env.ASSETS) return new Response('Page not found', { status: 404 });
+      const assetRequest = new Request(new URL(publicDocument, request.url), {
+        method: request.method,
+        headers: request.headers,
+        redirect: 'manual',
+      });
+      const assetResponse = await env.ASSETS.fetch(assetRequest);
+      const headers = new Headers(assetResponse.headers);
+      headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+      headers.delete('Location');
+      const status = assetResponse.status >= 300 && assetResponse.status < 400 ? 200 : assetResponse.status;
+      return new Response(request.method === 'HEAD' ? null : assetResponse.body, {
+        status,
+        statusText: status === assetResponse.status ? assetResponse.statusText : 'OK',
+        headers,
+      });
+    }
 
     if (url.pathname === '/login' || url.pathname === '/login.html') {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
