@@ -38,6 +38,7 @@
       align-items: center;
       justify-content: center;
       padding: 2rem 1rem;
+      transition: padding-top 220ms ease;
     }
 
     .container {
@@ -270,9 +271,64 @@
 
     footer a { color: #c4b5fd; text-decoration: none; }
     footer a:hover { color: #fff; text-decoration: underline; }
+
+    .announcement-banner {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 60;
+      min-height: 56px;
+      display: grid;
+      grid-template-columns: 1fr minmax(0, 820px) 1fr;
+      align-items: center;
+      padding: 0.65rem 1rem;
+      color: #fff;
+      text-align: center;
+      background: linear-gradient(90deg, #3939FF 0%, #782AD4 100%);
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.3);
+      opacity: 0;
+      transform: translateY(-100%);
+      transition: opacity 220ms ease, transform 220ms ease;
+    }
+
+    .announcement-banner[hidden] { display: none; }
+    .announcement-banner.is-visible { opacity: 1; transform: translateY(0); }
+    .announcement-message { grid-column: 2; margin: 0; line-height: 1.45; }
+    .announcement-message a { margin-left: 0.35rem; color: #fff; font-weight: 800; text-decoration: underline; text-underline-offset: 2px; }
+    .announcement-dismiss {
+      grid-column: 3;
+      justify-self: end;
+      width: 34px;
+      height: 34px;
+      border: 1px solid rgba(255, 255, 255, 0.65);
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      font-size: 1.35rem;
+      line-height: 1;
+      cursor: pointer;
+      transition: background 150ms ease, transform 150ms ease;
+    }
+    .announcement-dismiss:hover { background: rgba(255, 255, 255, 0.28); transform: scale(1.06); }
+    body.announcement-visible { padding-top: calc(2rem + var(--announcement-height, 0px)); }
+
+    @media (max-width: 620px) {
+      .announcement-banner { grid-template-columns: minmax(0, 1fr) 38px; gap: 0.5rem; padding: 0.65rem 0.75rem; }
+      .announcement-message { grid-column: 1; }
+      .announcement-dismiss { grid-column: 2; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .announcement-banner, .announcement-dismiss, body.announcement-visible { transition: none; }
+    }
   </style>
 </head>
 <body>
+
+  <div id="announcementBanner" class="announcement-banner" role="status" hidden>
+    <p class="announcement-message"><span id="announcementMessage"></span><a id="announcementLink" href="/tos"></a></p>
+    <button id="announcementDismiss" class="announcement-dismiss" type="button" aria-label="Dismiss announcement">×</button>
+  </div>
 
   <div class="container">
     <header class="header">
@@ -332,6 +388,76 @@
   </div>
 
   <script>
+    // Edit this block to change the notice or its lifetime. Set enabled to false to turn it off.
+    // A new id shows the notice again for visitors who dismissed an earlier version.
+    const announcementConfig = {
+      id: 'tos-update-2026-11-25',
+      enabled: true,
+      message: 'We’ve updated our Terms of Service. Please review the latest terms.',
+      linkLabel: 'Read the Terms',
+      href: '/tos',
+      expiresAt: '2026-12-02T23:59:59-05:00',
+    };
+
+    const announcementBanner = document.getElementById('announcementBanner');
+    const announcementMessage = document.getElementById('announcementMessage');
+    const announcementLink = document.getElementById('announcementLink');
+    const announcementDismiss = document.getElementById('announcementDismiss');
+    const announcementStorageKey = 'sp-announcement-dismissed-' + announcementConfig.id;
+    let announcementExpiryTimer;
+
+    function hideAnnouncement() {
+      if (announcementExpiryTimer) window.clearTimeout(announcementExpiryTimer);
+      if (announcementBanner.hidden) return;
+      announcementBanner.classList.remove('is-visible');
+      document.body.classList.remove('announcement-visible');
+      document.body.style.removeProperty('--announcement-height');
+      window.setTimeout(() => { announcementBanner.hidden = true; }, 240);
+    }
+
+    function updateAnnouncementSpacing() {
+      if (!announcementBanner.hidden) {
+        document.body.style.setProperty('--announcement-height', announcementBanner.getBoundingClientRect().height + 'px');
+      }
+    }
+
+    function initializeAnnouncement() {
+      const expiresAt = Date.parse(announcementConfig.expiresAt);
+      let dismissed = false;
+      try {
+        dismissed = localStorage.getItem(announcementStorageKey) === 'true';
+      } catch {
+        // Show the notice if browser storage is unavailable.
+      }
+      if (!announcementConfig.enabled || !(Date.now() < expiresAt) || dismissed) return;
+
+      announcementMessage.textContent = announcementConfig.message;
+      announcementLink.textContent = announcementConfig.linkLabel;
+      announcementLink.href = announcementConfig.href;
+      announcementBanner.hidden = false;
+      document.body.classList.add('announcement-visible');
+      updateAnnouncementSpacing();
+      window.requestAnimationFrame(() => announcementBanner.classList.add('is-visible'));
+
+      if ('ResizeObserver' in window) {
+        new ResizeObserver(updateAnnouncementSpacing).observe(announcementBanner);
+      } else {
+        window.addEventListener('resize', updateAnnouncementSpacing);
+      }
+      announcementExpiryTimer = window.setTimeout(hideAnnouncement, Math.max(0, expiresAt - Date.now()));
+    }
+
+    announcementDismiss.addEventListener('click', () => {
+      try {
+        localStorage.setItem(announcementStorageKey, 'true');
+      } catch {
+        // Dismiss for this page view even when browser storage is unavailable.
+      }
+      hideAnnouncement();
+    });
+
+    initializeAnnouncement();
+
     const swDot = document.getElementById('swDot');
     const swText = document.getElementById('swText');
 
