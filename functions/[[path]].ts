@@ -25,10 +25,50 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     ...context.env,
     ASSETS: {
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (typeof input === 'string' || input instanceof URL) {
-          return context.next(input.toString(), init);
+        const inputUrl = input instanceof Request
+          ? new URL(input.url)
+          : new URL(input.toString(), context.request.url);
+        const requestInit: RequestInit = { ...(init || {}), redirect: 'manual' };
+        const req = input instanceof Request
+          ? new Request(input, requestInit)
+          : new Request(inputUrl, requestInit);
+
+        let res = await context.next(req);
+        const shouldRetry = res.status === 404 || [301, 302, 307, 308].includes(res.status);
+
+        if (shouldRetry && (req.method === 'GET' || req.method === 'HEAD')) {
+          const extensionlessPath = inputUrl.pathname.replace(/\.html$/i, '') || '/';
+          const htmlPath = extensionlessPath === '/' ? '/index.html' : `${extensionlessPath}.html`;
+          const candidates = [extensionlessPath, htmlPath];
+          if (extensionlessPath === '/index') candidates.push('/');
+
+          const tried = new Set([inputUrl.pathname]);
+          for (const pathname of candidates) {
+            if (tried.has(pathname)) continue;
+            tried.add(pathname);
+            const candidateUrl = new URL(inputUrl.href);
+            candidateUrl.pathname = pathname;
+            const retryRequest = new Request(candidateUrl, {
+              method: req.method,
+              headers: req.headers,
+              redirect: 'manual',
+            });
+            res = await context.next(retryRequest);
+            if (res.status === 200) break;
+            if (res.status !== 404 && ![301, 302, 307, 308].includes(res.status)) break;
+          }
         }
-        return context.next(input, init);
+
+        const htmlPaths = new Set([
+          '/', '/index', '/index.html', '/login', '/login.html',
+          '/tos', '/tos.html', '/changelog', '/changelog.html',
+        ]);
+        if (res.status === 200 && (htmlPaths.has(inputUrl.pathname) || /\.html$/i.test(inputUrl.pathname))) {
+          const headers = new Headers(res.headers);
+          headers.set('Content-Type', 'text/html; charset=utf-8');
+          res = new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+        }
+        return res;
       },
       connect: () => {
         throw new Error('Socket connection not supported on ASSETS binding');
