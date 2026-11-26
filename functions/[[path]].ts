@@ -84,7 +84,16 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   };
 
   const requestUrl = new URL(context.request.url);
-  requestUrl.pathname = requestUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
+  const isPathBasedProxyRequest = requestUrl.pathname.startsWith('/proxy/');
+  let workerUrl = requestUrl;
+  if (isPathBasedProxyRequest) {
+    const targetPath = requestUrl.pathname.slice('/proxy/'.length)
+      .replace(/^(https?):\/(?!\/)/i, '$1://');
+    const targetFullUrl = targetPath + requestUrl.search;
+    workerUrl = new URL('/proxy', requestUrl.origin);
+    workerUrl.searchParams.set('url', targetFullUrl);
+  }
+
   const requestInit: RequestInit & { duplex?: 'half' } = {
     method: context.request.method,
     headers: context.request.headers,
@@ -94,11 +103,38 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     redirect: 'manual',
   };
   if (requestInit.body) requestInit.duplex = 'half';
-  const req = new Request(requestUrl, requestInit);
+  const req = new Request(workerUrl, requestInit);
 
-  return worker.fetch(
+  let response = await worker.fetch(
     req,
     envWithAssets,
     context as unknown as ExecutionContext
   );
+
+  // src/index.ts canonicalizes /proxy?url=... back to /proxy/<target>. Resolve
+  // that one internal redirect here so Pages does not send it through its edge router.
+  if (isPathBasedProxyRequest && response.status === 302) {
+    const location = response.headers.get('Location');
+    if (location) {
+      try {
+        const canonicalUrl = new URL(location, requestUrl.origin);
+        if (canonicalUrl.origin === requestUrl.origin && canonicalUrl.pathname.startsWith('/proxy/')) {
+          canonicalUrl.pathname = canonicalUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
+          const redirectedMethod = context.request.method === 'HEAD' ? 'HEAD' : 'GET';
+          const redirectedHeaders = new Headers(context.request.headers);
+          for (const header of ['content-length', 'content-type', 'content-encoding']) redirectedHeaders.delete(header);
+          const canonicalRequest = new Request(canonicalUrl, {
+            method: redirectedMethod,
+            headers: redirectedHeaders,
+            redirect: 'manual',
+          });
+          response = await worker.fetch(canonicalRequest, envWithAssets, context as unknown as ExecutionContext);
+        }
+      } catch {
+        // Leave any malformed redirect for the browser to handle normally.
+      }
+    }
+  }
+
+  return response;
 };
