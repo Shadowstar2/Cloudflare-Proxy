@@ -15,75 +15,61 @@ export interface Env {
 }
 
 /**
- * Computes deterministic HMAC/SHA-256 hash for session cookie validation
+ * Signs a session expiry timestamp with AUTH_TOKEN so sessions remain valid across deployments.
  */
-async function computeAuthCookieHash(authToken: string): Promise<string> {
+async function signSessionExpiry(expiryUnixMs: number, authToken: string): Promise<string> {
   const encoder = new TextEncoder();
-  const data = encoder.encode(authToken);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(authToken),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(String(expiryUnixMs)));
+  return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/**
- * Validates request authentication (Authorization header, X-Auth-Token, or cf_proxy_token cookie)
- */
 async function checkAuth(request: Request, env: Env): Promise<boolean> {
-  const expectedToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-  if (!expectedToken) {
-    return true; // No password configured
-  }
+  const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
+  if (!authToken) return true;
 
-  // 1. Authorization header (Bearer or Raw)
-  const authHeader = request.headers.get('Authorization');
-  if (authHeader) {
-    const raw = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (raw === expectedToken) return true;
-  }
-
-  // 2. X-Auth-Token header
-  const xAuth = request.headers.get('X-Auth-Token');
-  if (xAuth && xAuth.trim() === expectedToken) {
-    return true;
-  }
-
-  // 3. Browser session cookie
   const cookies = parseCookies(request.headers.get('Cookie'));
-  const cookieVal = cookies['cf_proxy_token'] || cookies['auth_token'];
-  if (cookieVal) {
-    const expectedHash = await computeAuthCookieHash(expectedToken);
-    if (cookieVal === expectedHash) return true;
-  }
+  const value = cookies['cf_proxy_token'];
+  if (!value) return false;
 
-  // 4. URL query fallback (?token=...)
-  try {
-    const url = new URL(request.url);
-    const qToken = url.searchParams.get('token');
-    if (qToken && qToken.trim() === expectedToken) return true;
-  } catch {}
+  const separator = value.indexOf('.');
+  if (separator <= 0 || separator === value.length - 1) return false;
 
-  return false;
+  const expiryText = value.slice(0, separator);
+  if (!/^\d+$/.test(expiryText)) return false;
+  const expiryUnixMs = Number(expiryText);
+  if (!Number.isSafeInteger(expiryUnixMs) || Date.now() >= expiryUnixMs) return false;
+
+  const suppliedSignature = value.slice(separator + 1);
+  if (!/^[a-f0-9]{64}$/i.test(suppliedSignature)) return false;
+  const expectedSignature = await signSessionExpiry(expiryUnixMs, authToken);
+  return suppliedSignature.toLowerCase() === expectedSignature;
 }
 
 function parseCookies(header: string | null): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!header) return cookies;
-  const pairs = header.split(';');
-  for (const pair of pairs) {
+  for (const pair of header.split(';')) {
     const idx = pair.indexOf('=');
-    if (idx !== -1) {
-      const key = pair.substring(0, idx).trim();
-      const val = pair.substring(idx + 1).trim();
-      cookies[key] = decodeURIComponent(val);
-    }
+    if (idx < 0) continue;
+    const key = pair.substring(0, idx).trim();
+    const rawValue = pair.substring(idx + 1).trim();
+    try { cookies[key] = decodeURIComponent(rawValue); } catch { cookies[key] = rawValue; }
   }
   return cookies;
 }
 
 async function buildSessionCookieHeader(env: Env, _isHttps: boolean): Promise<string> {
   const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-  const hash = await computeAuthCookieHash(authToken);
-  return `cf_proxy_token=${hash}; Max-Age=3600; Path=/; HttpOnly; Secure; SameSite=Lax`;
+  const expiryUnixMs = Date.now() + 3600_000;
+  const signature = await signSessionExpiry(expiryUnixMs, authToken);
+  return `cf_proxy_token=${expiryUnixMs}.${signature}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 function isTopLevelNavigation(request: Request): boolean {
@@ -816,18 +802,12 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  // POST /api/auth/logout
+  // Logout does not clear the session cookie; it expires naturally or is overwritten on sign-in.
   if (url.pathname === '/api/auth/logout') {
-    return new Response(
-      JSON.stringify({ ok: true, message: 'Logged out' }),
-      {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/json',
-          'Set-Cookie': `cf_proxy_token=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`,
-        },
-      }
-    );
+    return new Response(JSON.stringify({ ok: true, message: 'Session will expire automatically' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
   }
 
   return new Response('Not Found', { status: 404 });
@@ -842,7 +822,10 @@ export default {
     if (url.pathname === '/login' || url.pathname === '/login.html') {
       if (env.ASSETS) {
         const loginReq = new Request(new URL('/login.html', request.url).href, request);
-        return env.ASSETS.fetch(loginReq);
+        const loginResponse = await env.ASSETS.fetch(loginReq);
+        const loginHeaders = new Headers(loginResponse.headers);
+        loginHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return new Response(loginResponse.body, { status: loginResponse.status, statusText: loginResponse.statusText, headers: loginHeaders });
       }
       return new Response('Login page not found', { status: 404 });
     }

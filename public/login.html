@@ -178,7 +178,7 @@
     <div class="icon-badge">⚡</div>
     <h1>Shadow Proxy</h1>
     <p class="desc">
-      Enter the shared passphrase to unlock your <strong>1-hour sliding session</strong>.
+      Enter the shared passphrase to start a <strong>browser session lasting up to 1 hour</strong>.
     </p>
 
     <div class="error-msg" id="errorMsg"></div>
@@ -202,7 +202,7 @@
     </form>
 
     <div class="footer-note">
-      Protected with Cloudflare Workers &bull; 100% Stateless
+      Your session renews while you browse and ends when the browser session closes.
     </div>
   </div>
 
@@ -224,6 +224,8 @@
       try {
         const res = await fetch('/api/auth', {
           method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token }),
         });
@@ -232,7 +234,7 @@
           btn.textContent = 'Unlocked! Redirecting...';
           const params = new URLSearchParams(window.location.search);
           const redirect = params.get('redirect') || '/';
-          window.location.href = redirect;
+          window.location.replace(redirect);
         } else {
           const data = await res.json().catch(() => ({}));
           errorMsg.textContent = data.error || 'Invalid passphrase. Please verify AUTH_TOKEN.';
