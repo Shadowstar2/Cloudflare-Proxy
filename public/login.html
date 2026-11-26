@@ -232,6 +232,8 @@
         });
 
         if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data.token) sessionStorage.setItem('shadowProxyToken', data.token);
           btn.textContent = 'Unlocked! Redirecting...';
           const params = new URLSearchParams(window.location.search);
           const redirect = params.get('redirect') || '/';

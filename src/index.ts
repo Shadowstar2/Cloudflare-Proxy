@@ -30,26 +30,40 @@ async function signSessionExpiry(expiryUnixMs: number, authToken: string): Promi
   return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function validateSessionToken(value: string, authToken: string): Promise<boolean> {
+  const separator = value.indexOf('.');
+  if (separator <= 0 || separator === value.length - 1) return false;
+  const expiryText = value.slice(0, separator);
+  if (!/^\d+$/.test(expiryText)) return false;
+  const expiryUnixMs = Number(expiryText);
+  if (!Number.isSafeInteger(expiryUnixMs) || Date.now() >= expiryUnixMs) return false;
+  const suppliedSignature = value.slice(separator + 1);
+  if (!/^[a-f0-9]{64}$/i.test(suppliedSignature)) return false;
+  const expectedSignature = await signSessionExpiry(expiryUnixMs, authToken);
+  return suppliedSignature.toLowerCase() === expectedSignature;
+}
+
+async function createSessionToken(env: Env): Promise<string> {
+  const expiryUnixMs = Date.now() + 3600_000;
+  const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
+  return `${expiryUnixMs}.${await signSessionExpiry(expiryUnixMs, authToken)}`;
+}
+
 async function checkAuth(request: Request, env: Env): Promise<boolean> {
   const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
   if (!authToken) return true;
 
   const cookies = parseCookies(request.headers.get('Cookie'));
-  const value = cookies['cf_proxy_token'];
-  if (!value) return false;
-
-  const separator = value.indexOf('.');
-  if (separator <= 0 || separator === value.length - 1) return false;
-
-  const expiryText = value.slice(0, separator);
-  if (!/^\d+$/.test(expiryText)) return false;
-  const expiryUnixMs = Number(expiryText);
-  if (!Number.isSafeInteger(expiryUnixMs) || Date.now() >= expiryUnixMs) return false;
-
-  const suppliedSignature = value.slice(separator + 1);
-  if (!/^[a-f0-9]{64}$/i.test(suppliedSignature)) return false;
-  const expectedSignature = await signSessionExpiry(expiryUnixMs, authToken);
-  return suppliedSignature.toLowerCase() === expectedSignature;
+  const url = new URL(request.url);
+  const candidates = [
+    cookies['cf_proxy_token'],
+    request.headers.get('X-Shadow-Token') || undefined,
+    url.searchParams.get('t') || undefined,
+  ].filter((value): value is string => Boolean(value));
+  for (const value of candidates) {
+    if (await validateSessionToken(value, authToken)) return true;
+  }
+  return false;
 }
 
 function parseCookies(header: string | null): Record<string, string> {
@@ -66,36 +80,16 @@ function parseCookies(header: string | null): Record<string, string> {
 }
 
 async function buildSessionCookieHeader(env: Env, _isHttps: boolean): Promise<string> {
-  const authToken = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-  const expiryUnixMs = Date.now() + 3600_000;
-  const signature = await signSessionExpiry(expiryUnixMs, authToken);
-  return `cf_proxy_token=${expiryUnixMs}.${signature}; Path=/; HttpOnly; Secure; SameSite=Lax`;
+  const token = await createSessionToken(env);
+  return `cf_proxy_token=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 function isTopLevelNavigation(request: Request): boolean {
+  if (request.method !== 'GET') return false;
   const mode = request.headers.get('Sec-Fetch-Mode');
   if (mode === 'navigate') return true;
-  const accept = request.headers.get('Accept') || '';
-  return accept.includes('text/html');
-}
-
-/**
- * Returns full base URL ensuring directory paths retain trailing slash
- * Critical for Cookie Clicker: orteil.dashnet.org/cookieclicker/
- */
-function getBaseUrlForTarget(targetUrl: URL): string {
-  const path = targetUrl.pathname;
-  if (!path.endsWith('/')) {
-    const lastSlash = path.lastIndexOf('/');
-    const lastPart = path.substring(lastSlash + 1);
-    // If lastPart does not contain a file extension, treat as directory
-    if (lastPart && !lastPart.includes('.')) {
-      const clone = new URL(targetUrl.href);
-      clone.pathname = clone.pathname + '/';
-      return clone.href;
-    }
-  }
-  return targetUrl.href;
+  if (mode) return false;
+  return (request.headers.get('Accept') || '').includes('text/html');
 }
 
 function extractTargetUrl(requestUrl: URL): string | null {
@@ -158,19 +152,40 @@ function rewriteUrl(raw: string, baseUrl: string, proxyOrigin: string): string {
 }
 
 function rewriteSrcset(srcset: string, baseUrl: string, proxyOrigin: string): string {
-  if (!srcset) return srcset;
-  const parts = srcset.split(',');
-  return parts
-    .map((part) => {
-      const trimmed = part.trim();
-      if (!trimmed) return part;
-      const subParts = trimmed.split(/\s+/);
-      const url = subParts[0];
-      const descriptor = subParts.slice(1).join(' ');
-      const rewritten = rewriteUrl(url, baseUrl, proxyOrigin);
-      return descriptor ? `${rewritten} ${descriptor}` : rewritten;
-    })
-    .join(', ');
+  const candidates: string[] = [];
+  let position = 0;
+
+  while (position < srcset.length) {
+    while (position < srcset.length && /[\s,]/.test(srcset[position])) position++;
+    if (position >= srcset.length) break;
+
+    const start = position;
+    const isDataUrl = srcset.slice(position, position + 5).toLowerCase() === 'data:';
+    while (
+      position < srcset.length &&
+      !/\s/.test(srcset[position]) &&
+      (isDataUrl || srcset[position] !== ',')
+    ) position++;
+    const candidateUrl = srcset.slice(start, position);
+    let descriptor = '';
+
+    if (srcset[position] === ',') {
+      position++;
+    } else {
+      while (position < srcset.length && /\s/.test(srcset[position])) position++;
+      const descriptorStart = position;
+      while (position < srcset.length && srcset[position] !== ',') position++;
+      descriptor = srcset.slice(descriptorStart, position).trim();
+      if (srcset[position] === ',') position++;
+    }
+
+    if (candidateUrl) {
+      const routed = rewriteUrl(candidateUrl, baseUrl, proxyOrigin);
+      candidates.push(descriptor ? `${routed} ${descriptor}` : routed);
+    }
+  }
+
+  return candidates.join(', ');
 }
 
 class AttributeRewriter {
@@ -199,6 +214,22 @@ class AttributeRewriter {
   }
 }
 
+class StyleAttributeRewriter {
+  constructor(private baseUrl: string, private proxyOrigin: string) {}
+  element(element: Element) {
+    const style = element.getAttribute('style');
+    if (style) element.setAttribute('style', rewriteCssReferences(style, this.baseUrl, this.proxyOrigin));
+  }
+}
+
+function rewriteCssReferences(css: string, baseUrl: string, proxyOrigin: string): string {
+  return css
+    .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (_m, _quote: string, value: string) =>
+      'url("' + rewriteUrl(value, baseUrl, proxyOrigin).replace(/"/g, '%22') + '")')
+    .replace(/(@import\s+)(['"])([^'"]+)\2/gi, (_m, prefix: string, quote: string, value: string) =>
+      prefix + quote + rewriteUrl(value, baseUrl, proxyOrigin) + quote);
+}
+
 class HeadInjector {
   constructor(private clientScript: string) {}
 
@@ -210,15 +241,16 @@ class HeadInjector {
 function generateClientScript(targetUrl: URL, baseHref: string): string {
   return `<base href="${baseHref}">
 <script data-shadow-proxy="runtime">(function(){
-var base=${JSON.stringify(baseHref)}, prefix=location.origin+'/proxy?url=';
+var base=${JSON.stringify(baseHref)}, prefix=location.origin+'/proxy?url=', authToken=sessionStorage.getItem('shadowProxyToken')||'';
 function route(v,b){if(v==null)return v;var s=String(v).trim();if(!s||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(s)||s.indexOf(prefix)===0||s.indexOf('/proxy?url=')===0)return s;try{return prefix+encodeURIComponent(new URL(s,b||base).href)}catch(e){return s}}
 if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:${JSON.stringify(targetUrl.href)},baseHref:base,targetOrigin:${JSON.stringify(targetUrl.origin)}});
-document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var h=a.getAttribute('href');if(!h||/^(#|javascript:|mailto:|tel:)/i.test(h.trim()))return;e.preventDefault();e.stopImmediatePropagation();var u=route(h),t=(a.getAttribute('target')||'').toLowerCase();if(t==='_blank')window.open(u,'_blank');else location.assign(u)},true);
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||e.defaultPrevented||e.button!==0)return;var h=a.getAttribute('href');if(!h||/^(#|javascript:|mailto:|tel:)/i.test(h.trim()))return;var u=route(h);a.setAttribute('href',u);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();var t=(a.getAttribute('target')||'').toLowerCase();if(t==='_blank')window.open(u,'_blank');else window.location.href=u},true);
+document.addEventListener('auxclick',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(!h||/^(#|javascript:|mailto:|tel:)/i.test(h.trim()))return;var u=route(h);a.setAttribute('href',u);if(e.button===1){e.preventDefault();e.stopImmediatePropagation();window.open(u,'_blank')}},true);
 document.addEventListener('submit',function(e){var f=e.target;if(!f||!f.tagName||f.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=route(f.getAttribute('action')||base);if((f.method||'get').toLowerCase()==='get'){var raw=new URL(action,location.href).searchParams.get('url'),dest=new URL(raw||base);new FormData(f).forEach(function(v,k){if(typeof v==='string')dest.searchParams.append(k,v)});location.assign(prefix+encodeURIComponent(dest.href))}else{f.action=action;HTMLFormElement.prototype.submit.call(f)}},true);
 var o=window.open;window.open=function(u,n,f){return o.call(this,u?route(u):u,n,f)};
 ['pushState','replaceState'].forEach(function(k){var old=history[k];history[k]=function(st,title,u){if(u){var absolute=new URL(u,base).href;base=absolute;u=route(absolute)}return old.call(this,st,title,u)}});
-var fetch0=window.fetch;window.fetch=function(input,init){if(typeof input==='string'||input instanceof URL)input=route(input);else if(input&&input.url)input=new Request(route(input.url),input);return fetch0.call(this,input,init)};
-var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=route(u);return xo.apply(this,a)};
+var fetch0=window.fetch;window.fetch=function(input,init){var headers=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));if(authToken)headers.set('X-Shadow-Token',authToken);init=Object.assign({},init||{},{headers:headers,credentials:'include'});if(typeof input==='string'||input instanceof URL)input=route(input);else if(input&&input.url)input=new Request(route(input.url),input);return fetch0.call(this,input,init)};
+var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);a[1]=route(u);var result=xo.apply(this,a);if(authToken)this.setRequestHeader('X-Shadow-Token',authToken);return result};
 })();</script>`;
 }
 
@@ -416,7 +448,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   // 1. Verify Authentication
   const authenticated = await checkAuth(request, env);
   if (!authenticated) {
-    if (isNav) {
+    if (request.method === 'GET' && isNav) {
       return new Response(null, {
         status: 302,
         headers: {
@@ -500,6 +532,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     'x-forwarded-for',
     'x-forwarded-proto',
     'x-real-ip',
+    'x-shadow-token',
     'sec-fetch-dest',
     'sec-fetch-mode',
     'sec-fetch-site',
@@ -551,7 +584,6 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   // Set Host, Origin, and Referer matching target origin
-  upstreamHeaders.set('Host', targetUrl.host);
   upstreamHeaders.set('Origin', targetUrl.origin);
   upstreamHeaders.set('Referer', targetUrl.href);
   upstreamHeaders.set(
@@ -678,7 +710,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   const finalTargetUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : targetUrl;
-  const baseHref = getBaseUrlForTarget(finalTargetUrl);
+  const baseHref = finalTargetUrl.href;
   responseHeaders.set('X-Proxied-Url', finalTargetUrl.href);
   responseHeaders.set('X-Proxied-Base', baseHref);
   responseHeaders.set('X-Proxied-Origin', finalTargetUrl.origin);
@@ -693,6 +725,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
       .on('a', new AttributeRewriter('href', baseHref, requestUrl.origin))
       .on('link', new AttributeRewriter('href', baseHref, requestUrl.origin))
       .on('area', new AttributeRewriter('href', baseHref, requestUrl.origin))
+      .on('base', new AttributeRewriter('href', baseHref, requestUrl.origin))
       .on('script', new AttributeRewriter('src', baseHref, requestUrl.origin))
       .on('img', new AttributeRewriter('src', baseHref, requestUrl.origin))
       .on('img', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
@@ -708,7 +741,8 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
       .on('track', new AttributeRewriter('src', baseHref, requestUrl.origin))
       .on('embed', new AttributeRewriter('src', baseHref, requestUrl.origin))
       .on('object', new AttributeRewriter('data', baseHref, requestUrl.origin))
-      .on('link', new AttributeRewriter('imagesrcset', baseHref, requestUrl.origin, true));
+      .on('link', new AttributeRewriter('imagesrcset', baseHref, requestUrl.origin, true))
+      .on('[style]', new StyleAttributeRewriter(baseHref, requestUrl.origin));
 
     return rewriter.transform(
       new Response(upstreamResponse.body, {
@@ -721,11 +755,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 
   if (contentType.toLowerCase().includes('text/css') && upstreamResponse.body) {
     const css = await upstreamResponse.text();
-    const rewritten = css
-      .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (_m, _q: string, value: string) =>
-        'url("' + rewriteUrl(value, baseHref, requestUrl.origin).replace(/"/g, '%22') + '")')
-      .replace(/(@import\s+)(['"])([^'"]+)\2/gi, (_m, prefix: string, quote: string, value: string) =>
-        prefix + quote + rewriteUrl(value, baseHref, requestUrl.origin) + quote);
+    const rewritten = rewriteCssReferences(css, baseHref, requestUrl.origin);
     responseHeaders.delete('content-length');
     return new Response(rewritten, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: responseHeaders });
   }
@@ -738,7 +768,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   });
 }
 
-const LOCAL_PATHS = new Set(['/','/index.html','/login','/login.html','/api/auth','/sw.js','/proxy']);
+const LOCAL_PATHS = new Set(['/','/index.html','/login','/login.html','/browse','/browse.html','/api/auth','/sw.js','/proxy']);
 function isLocalPath(path: string): boolean { return LOCAL_PATHS.has(path); }
 function getRefererTarget(request: Request): URL | null {
   try { const value=new URL(request.headers.get('Referer')||'').searchParams.get('url'); return value ? new URL(value) : null; } catch { return null; }
@@ -780,9 +810,10 @@ async function handleAuth(request: Request, env: Env): Promise<Response> {
 
     const expected = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
     if (!expected || token.trim() === expected) {
-      const cookieHeader = await buildSessionCookieHeader(env, isHttps);
+      const sessionToken = await createSessionToken(env);
+      const cookieHeader = `cf_proxy_token=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax`;
       return new Response(
-        JSON.stringify({ ok: true, message: 'Authentication successful' }),
+        JSON.stringify({ ok: true, message: 'Authentication successful', token: sessionToken }),
         {
           status: 200,
           headers: {

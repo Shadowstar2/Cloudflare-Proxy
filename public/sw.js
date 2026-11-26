@@ -42,6 +42,8 @@ const LOCAL_ROUTES = new Set([
   '/index.html',
   '/login',
   '/login.html',
+  '/browse',
+  '/browse.html',
   '/sw.js',
   '/favicon.ico',
 ]);
