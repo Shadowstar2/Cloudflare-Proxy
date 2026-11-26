@@ -100,11 +100,14 @@ self.addEventListener('fetch', (event) => {
   const request = event.request;
   const requestUrl = new URL(request.url);
   const proxyOrigin = self.location.origin;
+  const isGitHubAsset = requestUrl.hostname === 'githubassets.com' || requestUrl.hostname.endsWith('.githubassets.com');
 
   if (requestUrl.origin === proxyOrigin && (isLocalPath(requestUrl.pathname) || isProxyPath(requestUrl.pathname))) return;
 
+  // Route external CDN requests (including GitHub module/style/worker fetches) directly;
+  // resolve same-origin root-relative assets against the referring proxied document or file.
   let target;
-  if (requestUrl.origin !== proxyOrigin) {
+  if (requestUrl.origin !== proxyOrigin || isGitHubAsset) {
     target = requestUrl;
   } else {
     const activeTarget = getActiveTarget(event, request);

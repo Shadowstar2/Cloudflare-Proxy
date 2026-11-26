@@ -250,6 +250,7 @@ class AttributeRewriter {
     private readonly srcset = false
   ) {}
   element(element: Element) {
+    if (isUntouchedLayoutElement(element)) return;
     const value = element.getAttribute(this.attributeName);
     if (!value) return;
     element.setAttribute(
@@ -261,7 +262,13 @@ class AttributeRewriter {
 
 class RemoveAttributeRewriter {
   constructor(private readonly attributeName: string) {}
-  element(element: Element) { element.removeAttribute(this.attributeName); }
+  element(element: Element) {
+    if (!isUntouchedLayoutElement(element)) element.removeAttribute(this.attributeName);
+  }
+}
+
+function isUntouchedLayoutElement(element: Element): boolean {
+  return ['svg', 'use', 'path', 'symbol', 'header'].includes(element.tagName.toLowerCase());
 }
 
 function rewriteCssReferences(css: string, baseUrl: string, proxyOrigin: string): string {
@@ -276,7 +283,7 @@ class InlineStyleRewriter {
   constructor(private readonly baseUrl: string, private readonly proxyOrigin: string) {}
   element(element: Element) {
     // Preserve sizing and layout styles on embedded media and SVG containers.
-    if (['picture', 'source', 'svg', 'iframe'].includes(element.tagName.toLowerCase())) return;
+    if (isUntouchedLayoutElement(element) || ['picture', 'source', 'iframe'].includes(element.tagName.toLowerCase())) return;
     const value = element.getAttribute('style');
     if (value) element.setAttribute('style', rewriteCssReferences(value, this.baseUrl, this.proxyOrigin));
   }
@@ -630,11 +637,15 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 
   const headers = new Headers(upstreamResponse.headers);
   preserveProxyCookies(headers, targetUrl.hostname);
+  const isGitHubAssetsHost = targetUrl.hostname === 'githubassets.com' || targetUrl.hostname.endsWith('.githubassets.com');
   for (const name of [
     'content-security-policy', 'content-security-policy-report-only', 'x-frame-options',
     'cross-origin-embedder-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy',
     'strict-transport-security',
-  ]) headers.delete(name);
+  ]) {
+    if (isGitHubAssetsHost && name.startsWith('cross-origin-')) continue;
+    headers.delete(name);
+  }
 
   const finalUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : new URL(targetUrl.href);
   if (targetUrl.pathname.endsWith('/') && finalUrl.pathname === targetUrl.pathname.slice(0, -1)) {
@@ -649,9 +660,11 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     } catch { /* Keep an invalid upstream Location from breaking the response. */ }
   }
 
-  headers.set('Access-Control-Allow-Origin', request.headers.get('Origin') || requestUrl.origin);
-  headers.set('Access-Control-Allow-Credentials', 'true');
-  headers.set('Access-Control-Expose-Headers', '*');
+  if (!isGitHubAssetsHost) {
+    headers.set('Access-Control-Allow-Origin', request.headers.get('Origin') || requestUrl.origin);
+    headers.set('Access-Control-Allow-Credentials', 'true');
+    headers.set('Access-Control-Expose-Headers', '*');
+  }
   for (const name of ['accept-ranges', 'content-range']) {
     const value = upstreamResponse.headers.get(name);
     if (value) headers.set(name, value);
@@ -803,7 +816,7 @@ export default {
       if (env.ASSETS) return env.ASSETS.fetch(request);
     }
 
-    if (!LOCAL_PATHS.has(url.pathname) && !url.pathname.startsWith('/api/auth/')) {
+    if (!LOCAL_PATHS.has(url.pathname) && !url.pathname.startsWith('/api/auth/') && !url.pathname.startsWith('/proxy/')) {
       const refererTarget = getRefererTarget(request);
       if (refererTarget) {
         try {
