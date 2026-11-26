@@ -282,7 +282,7 @@
       display: flex;
       justify-content: center;
       align-items: center;
-      padding: 10px 48px;
+      padding: 11px 48px;
       color: #fff;
       text-align: center;
       background: linear-gradient(90deg, #3939FF 0%, #782AD4 100%);
@@ -301,8 +301,11 @@
       align-items: center;
       justify-content: center;
       position: absolute;
-      right: 12px;
-      top: 50%;
+      right: 14px;
+      top: 0;
+      bottom: 0;
+      margin-top: auto;
+      margin-bottom: auto;
       width: 28px;
       height: 28px;
       padding: 0;
@@ -313,14 +316,15 @@
       font-size: 1.35rem;
       line-height: 1;
       cursor: pointer;
-      transform: translateY(-50%);
-      transition: background 150ms ease, transform 150ms ease;
+      transform: none;
+      transition: background 150ms ease;
     }
-    .announcement-dismiss:hover { background: rgba(255, 255, 255, 0.28); transform: translateY(-50%) scale(1.06); }
+    .announcement-dismiss svg { display: block; }
+    .announcement-dismiss:hover { background: rgba(255, 255, 255, 0.28); }
     body.announcement-visible { padding-top: calc(2rem + var(--announcement-height, 0px)); }
 
     @media (max-width: 620px) {
-      .announcement-banner { padding: 10px 48px; }
+      .announcement-banner { padding: 11px 48px; }
     }
     @media (prefers-reduced-motion: reduce) {
       .announcement-banner, .announcement-dismiss, body.announcement-visible { transition: none; }
@@ -331,7 +335,11 @@
 
   <aside id="announcementBanner" class="announcement-banner" role="status" hidden>
     <p class="announcement-message"><span id="announcementMessage"></span><a id="announcementLink" href="/tos"></a></p>
-    <button id="announcementDismiss" class="announcement-dismiss" type="button" aria-label="Dismiss announcement">×</button>
+    <button id="announcementDismiss" class="announcement-dismiss" type="button" aria-label="Dismiss announcement">
+      <svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true" focusable="false">
+        <path d="M3 3l8 8M11 3l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+    </button>
   </aside>
 
   <div class="container">
