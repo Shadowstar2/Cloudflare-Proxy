@@ -137,12 +137,23 @@ function toProxyUrl(targetUrl: string | URL, baseUrl: string | URL, proxyOrigin:
   if (!raw || /^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw)) return raw;
   try {
     const unwrapped = unwrapTargetUrl(raw, proxyOrigin);
-    const resolved = new URL(unwrapped, baseUrl);
+    const currentTargetUrl = new URL(baseUrl);
+    const resolved = new URL(unwrapped, currentTargetUrl);
+    const proxyHost = new URL(proxyOrigin).hostname;
+    if (resolved.hostname === proxyHost && !isProxyOwnedPath(resolved.pathname)) {
+      resolved.protocol = currentTargetUrl.protocol;
+      resolved.host = currentTargetUrl.host;
+    }
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return raw;
     return `/proxy/${resolved.href}`;
   } catch {
     return raw;
   }
+}
+
+function isProxyOwnedPath(pathname: string): boolean {
+  return pathname === '/' || pathname.startsWith('/proxy/') || pathname === '/proxy' ||
+    pathname.startsWith('/login') || pathname.startsWith('/api/auth') || pathname === '/sw.js';
 }
 
 function extractTargetUrl(requestUrl: URL): string | null {
@@ -253,18 +264,21 @@ class HeadInjector {
 
 function generateClientScript(targetUrl: URL, proxyOrigin: string): string {
   return `<script data-shadow-proxy="runtime">(function(){
-var base=${JSON.stringify(targetUrl.href)},origin=${JSON.stringify(proxyOrigin)},prefix=origin+'/proxy/';
+var origin=${JSON.stringify(proxyOrigin)},proxyHostname=new URL(origin).hostname,prefix='/proxy/';
 function unwrapTargetUrl(raw){var value=String(raw||'').trim();for(var pass=0;pass<16;pass++){var before=value;value=value.replace(/^(https?):\\/(?!\\/)/i,'$1://').replace(/^(https?):\\/{3,}/i,'$1://');if(value.indexOf(origin+'/proxy/')===0)value=value.slice((origin+'/proxy/').length);else if(value.indexOf('/proxy/')===0)value=value.slice(7);else if(value.indexOf('/proxy?url=')===0||value.indexOf(origin+'/proxy?')===0){try{value=new URL(value,origin).searchParams.get('url')||value}catch(e){}}if(!/^https?:\\/\\//i.test(value)&&/%3a|%2f/i.test(value)){try{value=decodeURIComponent(value)}catch(e){}}var nested=value.lastIndexOf('/proxy/http');if(nested>=0)value=value.slice(nested+7);else{var lastProxy=value.lastIndexOf('/proxy/'),lastHttp=Math.max(value.lastIndexOf('https://'),value.lastIndexOf('http://'));if(lastProxy>=0&&lastHttp>lastProxy)value=value.slice(lastHttp)}value=value.replace(/^(https?):\\/(?!\\/)/i,'$1://');if(value===before)break}return value}
-function toProxyUrl(value,baseUrl){if(value==null)return value;var raw=String(value).trim();if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw))return raw;try{var unwrapped=unwrapTargetUrl(raw),resolved=new URL(unwrapped,baseUrl||base);if(resolved.origin===origin&&resolved.pathname.indexOf('/proxy/')===0){var inner=unwrapTargetUrl(resolved.pathname+resolved.search,origin);resolved=new URL(inner)}if(resolved.protocol!=='http:'&&resolved.protocol!=='https:')return raw;return prefix+resolved.href}catch(e){return raw}}
-function targetFromProxy(value){try{var url=new URL(value,location.href);var inner=unwrapTargetUrl(url.pathname+url.search,origin);return new URL(inner)}catch(e){return null}}
-if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:base,baseHref:base});
-document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=toProxyUrl(href,base);a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
-document.addEventListener('submit',function(e){var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=toProxyUrl(form.getAttribute('action')||base,base);if((form.method||'get').toLowerCase()==='get'){var target=targetFromProxy(action)||new URL(action,base);new FormData(form).forEach(function(value,key){if(typeof value==='string')target.searchParams.append(key,value)});window.location.href=toProxyUrl(target.href,base)}else{form.action=action;HTMLFormElement.prototype.submit.call(form)}},true);
-var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?toProxyUrl(url,base):url,name,features)};
-['pushState','replaceState'].forEach(function(method){var original=history[method];history[method]=function(state,title,url){if(url){try{var resolved=new URL(url,base);url=toProxyUrl(resolved.href,base);if(resolved.origin!==origin)base=resolved.href}catch(e){}}return original.call(this,state,title,url)}});
-var fetch0=window.fetch;window.fetch=function(input,init){var headers=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));init=Object.assign({},init||{},{headers:headers,credentials:'include'});if(typeof input==='string'||input instanceof URL)input=toProxyUrl(input,base);else if(input&&input.url)input=new Request(toProxyUrl(input.url,base),input);return fetch0.call(this,input,init)};
-var xhr0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);args[1]=toProxyUrl(url,base);return xhr0.apply(this,args)};
-var beacon0=navigator.sendBeacon;if(beacon0)navigator.sendBeacon=function(url,data){return beacon0.call(this,toProxyUrl(url,base),data)};
+var initial=location.pathname.replace(/^\\/proxy\\//,'')+location.search,currentTargetUrl;try{currentTargetUrl=new URL(unwrapTargetUrl(initial),${JSON.stringify(targetUrl.href)})}catch(e){currentTargetUrl=new URL(${JSON.stringify(targetUrl.href)})}window.__SHADOW_TARGET__=currentTargetUrl.href;
+function getTarget(){try{currentTargetUrl=new URL(window.__SHADOW_TARGET__)}catch(e){}return currentTargetUrl}
+function toProxyUrl(value,baseUrl){if(value==null)return value;var raw=String(value).trim();if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw))return raw;try{var active=baseUrl?new URL(baseUrl):getTarget(),resolved=new URL(unwrapTargetUrl(raw),active);if(resolved.hostname===proxyHostname&&!(/^\\/proxy(?:\\/|$)/.test(resolved.pathname)||/^\\/login/.test(resolved.pathname)||/^\\/api\\/auth/.test(resolved.pathname)||resolved.pathname==='/sw.js'||resolved.pathname==='/')){resolved.protocol=active.protocol;resolved.host=active.host}if(resolved.protocol!=='http:'&&resolved.protocol!=='https:')return raw;return prefix+resolved.href}catch(e){return raw}}
+function targetFromProxy(value){try{var url=new URL(value,origin);return new URL(unwrapTargetUrl(url.pathname+url.search,origin))}catch(e){return null}}
+function updateTarget(target){currentTargetUrl=new URL(target.href||target);window.__SHADOW_TARGET__=currentTargetUrl.href;if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:currentTargetUrl.href,baseHref:currentTargetUrl.href})}
+updateTarget(currentTargetUrl);
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=toProxyUrl(href,getTarget());a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
+document.addEventListener('submit',function(e){var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var active=getTarget(),action=toProxyUrl(form.getAttribute('action')||active.href,active);if((form.method||'get').toLowerCase()==='get'){var target=targetFromProxy(action)||new URL(action,active.href);new FormData(form).forEach(function(value,key){if(typeof value==='string')target.searchParams.append(key,value)});window.location.href=toProxyUrl(target.href,active)}else{form.action=action;HTMLFormElement.prototype.submit.call(form)}},true);
+var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?toProxyUrl(url,getTarget()):url,name,features)};
+['pushState','replaceState'].forEach(function(method){var original=history[method];history[method]=function(state,title,url){if(url){try{var resolved=new URL(unwrapTargetUrl(url),getTarget());updateTarget(resolved);url='/proxy/'+resolved.href}catch(e){}}return original.call(this,state,title,url)}});
+var fetch0=window.fetch;window.fetch=function(input,init){var active=getTarget(),options=Object.assign({},init||{});options.credentials='include';if(input instanceof Request){var requestTarget=toProxyUrl(input.url,active),cloned=new Request(requestTarget,input);input=options&&Object.keys(options).length>1?new Request(cloned,options):cloned}else if(typeof input==='string'||input instanceof URL){input=toProxyUrl(input,active)}else if(input&&input.url){input=new Request(toProxyUrl(input.url,active),input)}return fetch0.call(this,input,options)};
+var xhr0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);args[1]=toProxyUrl(url,getTarget());return xhr0.apply(this,args)};
+var beacon0=navigator.sendBeacon;if(beacon0)navigator.sendBeacon=function(url,data){return beacon0.call(this,toProxyUrl(url,getTarget()),data)};
 })();</script>`;
 }
 
@@ -501,6 +515,14 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   } catch {
     if (isNav) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: targetText });
     return new Response(JSON.stringify({ error: 'Invalid URL', targetUrl: targetText }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  if (targetUrl.hostname === requestUrl.hostname && !isProxyOwnedPath(targetUrl.pathname)) {
+    const refererTarget = getRefererTarget(request);
+    if (refererTarget && refererTarget.hostname !== requestUrl.hostname) {
+      targetUrl.protocol = refererTarget.protocol;
+      targetUrl.host = refererTarget.host;
+    }
   }
 
   const upstreamHeaders = new Headers();

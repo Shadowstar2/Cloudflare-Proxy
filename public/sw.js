@@ -68,8 +68,16 @@ function getActiveTarget(event, request) {
   return null;
 }
 
-function pathForProxy(target) {
+function pathForProxy(target, currentTarget) {
   const unwrapped = new URL(unwrapTargetUrl(target.href, self.location.origin));
+  const active = currentTarget ? new URL(currentTarget.href || currentTarget) : null;
+  if (active && unwrapped.hostname === self.location.hostname && !(
+    unwrapped.pathname === '/' || unwrapped.pathname.startsWith('/proxy/') || unwrapped.pathname === '/proxy' ||
+    unwrapped.pathname.startsWith('/login') || unwrapped.pathname.startsWith('/api/auth') || unwrapped.pathname === '/sw.js'
+  )) {
+    unwrapped.protocol = active.protocol;
+    unwrapped.host = active.host;
+  }
   return new URL('/proxy/' + unwrapped.href, self.location.origin).href;
 }
 
@@ -104,7 +112,8 @@ self.addEventListener('fetch', (event) => {
     target = new URL(requestUrl.pathname + requestUrl.search, activeTarget);
   }
 
-  const proxyTarget = pathForProxy(target);
+  const activeTarget = getActiveTarget(event, request);
+  const proxyTarget = pathForProxy(target, activeTarget);
   if (request.mode === 'navigate') {
     const status = request.method === 'POST' ? 307 : 302;
     event.respondWith(Promise.resolve(new Response(null, {
