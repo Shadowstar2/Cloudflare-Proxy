@@ -52,6 +52,10 @@ function isProxyPath(pathname) {
   return pathname.startsWith('/proxy/');
 }
 
+function isForcedProxyFile(pathname) {
+  return /\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|epub|txt|csv|zip|rar|7z|tar|gz|json|xml|wasm)$/i.test(pathname);
+}
+
 function isLocalPath(pathname) {
   return LOCAL_PATHS.has(pathname) || pathname.startsWith('/api/auth') || pathname === '/proxy';
 }
@@ -102,8 +106,12 @@ self.addEventListener('fetch', (event) => {
   const requestUrl = new URL(request.url);
   const proxyOrigin = self.location.origin;
   const isGitHubAsset = requestUrl.hostname === 'githubassets.com' || requestUrl.hostname.endsWith('.githubassets.com');
+  const isPassiveMedia = ['image', 'audio', 'video'].includes(request.destination);
 
   if (requestUrl.origin === proxyOrigin && (isLocalPath(requestUrl.pathname) || isProxyPath(requestUrl.pathname))) return;
+  if (isPassiveMedia && !isForcedProxyFile(requestUrl.pathname) &&
+      (requestUrl.protocol === 'http:' || requestUrl.protocol === 'https:') &&
+      requestUrl.origin !== proxyOrigin && !requestUrl.pathname.includes('/proxy/')) return;
 
   // Route external CDN requests (including GitHub module/style/worker fetches) directly;
   // resolve same-origin root-relative assets against the referring proxied document or file.

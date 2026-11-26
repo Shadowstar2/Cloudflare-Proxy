@@ -188,6 +188,20 @@ function toProxyUrl(targetUrl: string | URL, baseUrl: string | URL, proxyOrigin:
   }
 }
 
+function toDirectMediaUrl(targetUrl: string, baseUrl: string, proxyOrigin: string): string {
+  const raw = targetUrl.trim();
+  if (!raw || /^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw)) return raw;
+  try {
+    const resolved = new URL(unwrapTargetUrl(raw, proxyOrigin), baseUrl);
+    if (/\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|epub|txt|csv|zip|rar|7z|tar|gz|json|xml|wasm)$/i.test(resolved.pathname)) {
+      return toProxyUrl(resolved.href, baseUrl, proxyOrigin);
+    }
+    return resolved.protocol === 'http:' || resolved.protocol === 'https:' ? resolved.href : raw;
+  } catch {
+    return raw;
+  }
+}
+
 function isProxyOwnedPath(pathname: string): boolean {
   return pathname === '/' || pathname.startsWith('/proxy/') || pathname === '/proxy' ||
     pathname.startsWith('/login') || pathname.startsWith('/api/auth') || pathname === '/sw.js';
@@ -217,7 +231,7 @@ function normalizeTargetUrl(value: string): string | null {
   }
 }
 
-function rewriteSrcset(value: string, baseUrl: string, proxyOrigin: string): string {
+function rewriteSrcset(value: string, baseUrl: string, proxyOrigin: string, directMedia = false): string {
   const candidates: string[] = [];
   let index = 0;
   while (index < value.length) {
@@ -237,7 +251,12 @@ function rewriteSrcset(value: string, baseUrl: string, proxyOrigin: string): str
       descriptor = value.slice(descriptorStart, index).trim();
       if (value[index] === ',') index++;
     }
-    if (url) candidates.push(toProxyUrl(url, baseUrl, proxyOrigin) + (descriptor ? ` ${descriptor}` : ''));
+    if (url) {
+      const resolved = directMedia
+        ? toDirectMediaUrl(url, baseUrl, proxyOrigin)
+        : toProxyUrl(url, baseUrl, proxyOrigin);
+      candidates.push(resolved + (descriptor ? ` ${descriptor}` : ''));
+    }
   }
   return candidates.join(', ');
 }
@@ -247,17 +266,30 @@ class AttributeRewriter {
     private readonly attributeName: string,
     private readonly baseUrl: string,
     private readonly proxyOrigin: string,
-    private readonly srcset = false
+    private readonly srcset = false,
+    private readonly directMedia = false
   ) {}
   element(element: Element) {
     if (isUntouchedLayoutElement(element)) return;
+    if (!this.directMedia && isPassiveMediaAttribute(element.tagName.toLowerCase(), this.attributeName)) return;
     const value = element.getAttribute(this.attributeName);
     if (!value) return;
     element.setAttribute(
       this.attributeName,
-      this.srcset ? rewriteSrcset(value, this.baseUrl, this.proxyOrigin) : toProxyUrl(value, this.baseUrl, this.proxyOrigin)
+      this.srcset
+        ? rewriteSrcset(value, this.baseUrl, this.proxyOrigin, this.directMedia)
+        : this.directMedia
+          ? toDirectMediaUrl(value, this.baseUrl, this.proxyOrigin)
+          : toProxyUrl(value, this.baseUrl, this.proxyOrigin)
     );
   }
+}
+
+function isPassiveMediaAttribute(tagName: string, attributeName: string): boolean {
+  if (attributeName === 'src') return ['img', 'video', 'audio', 'source'].includes(tagName);
+  if (attributeName === 'poster') return tagName === 'video';
+  if (attributeName === 'srcset') return tagName === 'img' || tagName === 'source';
+  return false;
 }
 
 class RemoveAttributeRewriter {
@@ -318,6 +350,7 @@ function toProxyUrl(value,baseUrl){if(value==null)return value;var raw=String(va
 function targetFromProxy(value){try{var url=new URL(value,origin);return new URL(unwrapTargetUrl(url.pathname+url.search,origin))}catch(e){return null}}
 function updateTarget(target){currentTargetUrl=new URL(target.href||target);window.__SHADOW_TARGET__=currentTargetUrl.href;if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:currentTargetUrl.href,baseHref:currentTargetUrl.href})}
 updateTarget(currentTargetUrl);
+window.addEventListener('error',function(event){var el=event.target;if(!el||!el.tagName||el.dataset&&el.dataset.spFallback)return;var tag=el.tagName.toLowerCase();if(['img','video','audio','source'].indexOf(tag)<0)return;var original=el.currentSrc||el.getAttribute('src')||el.src;if(!original||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(original))return;try{var resolved=new URL(unwrapTargetUrl(original),getTarget());if(resolved.protocol!=='http:'&&resolved.protocol!=='https:')return;el.dataset.spFallback='1';el.removeAttribute('srcset');el.setAttribute('src',prefix+resolved.href);var parent=el.parentElement;if(tag==='source'&&parent&&/^(VIDEO|AUDIO)$/.test(parent.tagName))parent.load();else if(tag==='video'||tag==='audio')el.load()}catch(e){}},true);
 document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=toProxyUrl(href,getTarget());a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
 document.addEventListener('submit',function(e){var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var active=getTarget(),action=toProxyUrl(form.getAttribute('action')||active.href,active);if((form.method||'get').toLowerCase()==='get'){var target=targetFromProxy(action)||new URL(action,active.href);new FormData(form).forEach(function(value,key){if(typeof value==='string')target.searchParams.append(key,value)});window.location.href=toProxyUrl(target.href,active)}else{form.action=action;HTMLFormElement.prototype.submit.call(form)}},true);
 var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?toProxyUrl(url,getTarget()):url,name,features)};
@@ -676,6 +709,13 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     headers.delete('content-length');
     const rewriter = new HTMLRewriter()
       .on('head', new HeadInjector(generateClientScript(finalUrl, requestUrl.origin)))
+      .on('img[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin, false, true))
+      .on('video[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin, false, true))
+      .on('audio[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin, false, true))
+      .on('source[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin, false, true))
+      .on('video[poster]', new AttributeRewriter('poster', finalUrl.href, requestUrl.origin, false, true))
+      .on('img[srcset]', new AttributeRewriter('srcset', finalUrl.href, requestUrl.origin, true, true))
+      .on('source[srcset]', new AttributeRewriter('srcset', finalUrl.href, requestUrl.origin, true, true))
       .on('[href]', new AttributeRewriter('href', finalUrl.href, requestUrl.origin))
       .on('[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin))
       .on('[action]', new AttributeRewriter('action', finalUrl.href, requestUrl.origin))
