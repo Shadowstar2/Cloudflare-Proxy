@@ -562,7 +562,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   // Keep the existing query-style landing-page link working, then use path-based URLs for all proxy pages.
-  if (requestUrl.pathname === '/proxy' && requestUrl.searchParams.has('url')) {
+  if (requestUrl.pathname === '/proxy' && requestUrl.searchParams.has('url') && !request.headers.has('X-Shadow-Target-Url')) {
     const queryTarget = normalizeTargetUrl(requestUrl.searchParams.get('url') || '');
     if (!queryTarget) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: requestUrl.searchParams.get('url') || '' });
     return new Response(null, { status: 302, headers: {
@@ -581,7 +581,8 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
     }});
   }
 
-  const targetText = extractTargetUrl(requestUrl);
+  const overrideTarget = request.headers.get('X-Shadow-Target-Url') || requestUrl.searchParams.get('url');
+  const targetText = overrideTarget ? normalizeTargetUrl(overrideTarget) : extractTargetUrl(requestUrl);
   if (!targetText) {
     if (isNav) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: '' });
     return new Response(JSON.stringify({ error: 'Missing URL parameter' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
@@ -607,7 +608,7 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   const upstreamHeaders = new Headers();
   const blockedHeaders = new Set([
     'host', 'connection', 'keep-alive', 'cf-connecting-ip', 'cf-ipcountry', 'cf-ray',
-    'cf-visitor', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip', 'x-shadow-token',
+    'cf-visitor', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip', 'x-shadow-token', 'x-shadow-target-url',
     'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-user', 'origin', 'referer',
   ]);
   request.headers.forEach((value, key) => {

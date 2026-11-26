@@ -84,57 +84,34 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   };
 
   const requestUrl = new URL(context.request.url);
-  const isPathBasedProxyRequest = requestUrl.pathname.startsWith('/proxy/');
-  let workerUrl = requestUrl;
-  if (isPathBasedProxyRequest) {
-    const targetPath = requestUrl.pathname.slice('/proxy/'.length)
-      .replace(/^(https?):\/(?!\/)/i, '$1://');
-    const targetFullUrl = targetPath + requestUrl.search;
-    workerUrl = new URL('/proxy', requestUrl.origin);
-    workerUrl.searchParams.set('url', targetFullUrl);
+  const repairedPathTarget = requestUrl.pathname.startsWith('/proxy/')
+    ? requestUrl.pathname.slice('/proxy/'.length).replace(/^(https?):\/(?!\/)/i, '$1://')
+    : null;
+  const targetOverride = repairedPathTarget
+    ? repairedPathTarget + requestUrl.search
+    : requestUrl.pathname === '/proxy'
+      ? requestUrl.searchParams.get('url')
+      : null;
+  if (targetOverride && requestUrl.pathname.startsWith('/proxy/')) {
+    requestUrl.pathname = requestUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
   }
 
+  const requestHeaders = new Headers(context.request.headers);
+  if (targetOverride) requestHeaders.set('X-Shadow-Target-Url', targetOverride);
   const requestInit: RequestInit & { duplex?: 'half' } = {
     method: context.request.method,
-    headers: context.request.headers,
+    headers: requestHeaders,
     body: context.request.method === 'GET' || context.request.method === 'HEAD'
       ? undefined
       : context.request.body,
     redirect: 'manual',
   };
   if (requestInit.body) requestInit.duplex = 'half';
-  const req = new Request(workerUrl, requestInit);
+  const req = new Request(requestUrl, requestInit);
 
-  let response = await worker.fetch(
+  return worker.fetch(
     req,
     envWithAssets,
     context as unknown as ExecutionContext
   );
-
-  // src/index.ts canonicalizes /proxy?url=... back to /proxy/<target>. Resolve
-  // that one internal redirect here so Pages does not send it through its edge router.
-  if (isPathBasedProxyRequest && response.status === 302) {
-    const location = response.headers.get('Location');
-    if (location) {
-      try {
-        const canonicalUrl = new URL(location, requestUrl.origin);
-        if (canonicalUrl.origin === requestUrl.origin && canonicalUrl.pathname.startsWith('/proxy/')) {
-          canonicalUrl.pathname = canonicalUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
-          const redirectedMethod = context.request.method === 'HEAD' ? 'HEAD' : 'GET';
-          const redirectedHeaders = new Headers(context.request.headers);
-          for (const header of ['content-length', 'content-type', 'content-encoding']) redirectedHeaders.delete(header);
-          const canonicalRequest = new Request(canonicalUrl, {
-            method: redirectedMethod,
-            headers: redirectedHeaders,
-            redirect: 'manual',
-          });
-          response = await worker.fetch(canonicalRequest, envWithAssets, context as unknown as ExecutionContext);
-        }
-      } catch {
-        // Leave any malformed redirect for the browser to handle normally.
-      }
-    }
-  }
-
-  return response;
 };
