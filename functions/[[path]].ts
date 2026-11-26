@@ -85,7 +85,16 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
   const requestUrl = new URL(context.request.url);
   requestUrl.pathname = requestUrl.pathname.replace(/^\/proxy\/(https?):\/(?!\/)/i, '/proxy/$1://');
-  const req = new Request(requestUrl, context.request);
+  const requestInit: RequestInit & { duplex?: 'half' } = {
+    method: context.request.method,
+    headers: context.request.headers,
+    body: context.request.method === 'GET' || context.request.method === 'HEAD'
+      ? undefined
+      : context.request.body,
+    redirect: 'manual',
+  };
+  if (requestInit.body) requestInit.duplex = 'half';
+  const req = new Request(requestUrl, requestInit);
 
   return worker.fetch(
     req,
