@@ -79,11 +79,6 @@ function parseCookies(header: string | null): Record<string, string> {
   return cookies;
 }
 
-async function buildSessionCookieHeader(env: Env, _isHttps: boolean): Promise<string> {
-  const token = await createSessionToken(env);
-  return `cf_proxy_token=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`;
-}
-
 function isTopLevelNavigation(request: Request): boolean {
   if (request.method !== 'GET') return false;
   const mode = request.headers.get('Sec-Fetch-Mode');
@@ -92,139 +87,123 @@ function isTopLevelNavigation(request: Request): boolean {
   return (request.headers.get('Accept') || '').includes('text/html');
 }
 
-function extractTargetUrl(requestUrl: URL): string | null {
-  const queryUrl = requestUrl.searchParams.get('url');
-  if (queryUrl) {
-    let trimmed = queryUrl.trim();
-    if (!/^https?:\/\//i.test(trimmed)) {
-      trimmed = 'https://' + trimmed;
-    }
-    return trimmed;
-  }
-
-  if (requestUrl.pathname.startsWith('/proxy/')) {
-    let rawPath = requestUrl.pathname.slice('/proxy/'.length);
-    if (requestUrl.search) {
-      rawPath += requestUrl.search;
-    }
-    try {
-      rawPath = decodeURIComponent(rawPath);
-    } catch {
-      // ignore
-    }
-    let trimmed = rawPath.trim();
-    if (!/^https?:\/\//i.test(trimmed)) {
-      trimmed = 'https://' + trimmed;
-    }
-    return trimmed;
-  }
-
-  return null;
+async function buildSessionCookieHeader(env: Env, _isHttps: boolean): Promise<string> {
+  const token = await createSessionToken(env);
+  return `cf_proxy_token=${token}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
-function rewriteUrl(raw: string, baseUrl: string, proxyOrigin: string): string {
-  if (!raw) return raw;
-  const trimmed = raw.trim();
-  if (
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('blob:') ||
-    trimmed.startsWith('javascript:') ||
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('mailto:') ||
-    trimmed.startsWith('tel:')
-  ) {
-    return raw;
-  }
-  if (
-    trimmed.startsWith('/proxy?url=') ||
-    trimmed.startsWith(proxyOrigin + '/proxy?url=') ||
-    trimmed.startsWith('/proxy/')
-  ) {
-    return raw;
-  }
+function toProxyUrl(targetUrl: string | URL, baseUrl: string | URL, proxyOrigin: string): string {
+  const raw = String(targetUrl).trim();
+  if (!raw || /^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw)) return raw;
+  if (raw.startsWith('/proxy/') || raw.startsWith('/proxy?url=')) return raw;
 
   try {
-    const resolved = new URL(trimmed, baseUrl).href;
-    return `${proxyOrigin}/proxy?url=${encodeURIComponent(resolved)}`;
+    const resolved = new URL(raw, baseUrl);
+    if (
+      resolved.origin === proxyOrigin &&
+      (resolved.pathname.startsWith('/proxy/') || resolved.pathname === '/proxy')
+    ) {
+      return resolved.pathname + resolved.search + resolved.hash;
+    }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return raw;
+    return `${proxyOrigin}/proxy/${resolved.href}`;
   } catch {
     return raw;
   }
 }
 
-function rewriteSrcset(srcset: string, baseUrl: string, proxyOrigin: string): string {
-  const candidates: string[] = [];
-  let position = 0;
+function extractTargetUrl(requestUrl: URL): string | null {
+  const queryTarget = requestUrl.searchParams.get('url');
+  if (queryTarget) return normalizeTargetUrl(queryTarget);
 
-  while (position < srcset.length) {
-    while (position < srcset.length && /[\s,]/.test(srcset[position])) position++;
-    if (position >= srcset.length) break;
-
-    const start = position;
-    const isDataUrl = srcset.slice(position, position + 5).toLowerCase() === 'data:';
-    while (
-      position < srcset.length &&
-      !/\s/.test(srcset[position]) &&
-      (isDataUrl || srcset[position] !== ',')
-    ) position++;
-    const candidateUrl = srcset.slice(start, position);
-    let descriptor = '';
-
-    if (srcset[position] === ',') {
-      position++;
-    } else {
-      while (position < srcset.length && /\s/.test(srcset[position])) position++;
-      const descriptorStart = position;
-      while (position < srcset.length && srcset[position] !== ',') position++;
-      descriptor = srcset.slice(descriptorStart, position).trim();
-      if (srcset[position] === ',') position++;
+  if (requestUrl.pathname.startsWith('/proxy/')) {
+    let pathTarget = requestUrl.pathname.slice('/proxy/'.length) + requestUrl.search;
+    if (!/^https?:\/\//i.test(pathTarget)) {
+      try { pathTarget = decodeURIComponent(pathTarget); } catch { /* Preserve raw URL text. */ }
     }
-
-    if (candidateUrl) {
-      const routed = rewriteUrl(candidateUrl, baseUrl, proxyOrigin);
-      candidates.push(descriptor ? `${routed} ${descriptor}` : routed);
-    }
+    return normalizeTargetUrl(pathTarget);
   }
+  return null;
+}
 
+function normalizeTargetUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const target = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
+    return target.href;
+  } catch {
+    return null;
+  }
+}
+
+function rewriteSrcset(value: string, baseUrl: string, proxyOrigin: string): string {
+  const candidates: string[] = [];
+  let index = 0;
+  while (index < value.length) {
+    while (index < value.length && (value.charCodeAt(index) <= 32 || value[index] === ',')) index++;
+    if (index >= value.length) break;
+    const start = index;
+    const dataUrl = value.slice(index, index + 5).toLowerCase() === 'data:';
+    while (index < value.length && value.charCodeAt(index) > 32 && (dataUrl || value[index] !== ',')) index++;
+    const url = value.slice(start, index);
+    let descriptor = '';
+    if (value[index] === ',') {
+      index++;
+    } else {
+      while (index < value.length && value.charCodeAt(index) <= 32) index++;
+      const descriptorStart = index;
+      while (index < value.length && value[index] !== ',') index++;
+      descriptor = value.slice(descriptorStart, index).trim();
+      if (value[index] === ',') index++;
+    }
+    if (url) candidates.push(toProxyUrl(url, baseUrl, proxyOrigin) + (descriptor ? ` ${descriptor}` : ''));
+  }
   return candidates.join(', ');
 }
 
 class AttributeRewriter {
   constructor(
-    private attributeName: string,
-    private baseUrl: string,
-    private proxyOrigin: string,
-    private isSrcset: boolean = false
+    private readonly attributeName: string,
+    private readonly baseUrl: string,
+    private readonly proxyOrigin: string,
+    private readonly srcset = false
   ) {}
-
   element(element: Element) {
-    const attribute = element.getAttribute(this.attributeName);
-    if (attribute) {
-      if (this.isSrcset) {
-        element.setAttribute(
-          this.attributeName,
-          rewriteSrcset(attribute, this.baseUrl, this.proxyOrigin)
-        );
-      } else {
-        element.setAttribute(
-          this.attributeName,
-          rewriteUrl(attribute, this.baseUrl, this.proxyOrigin)
-        );
-      }
-    }
+    const value = element.getAttribute(this.attributeName);
+    if (!value) return;
+    element.setAttribute(
+      this.attributeName,
+      this.srcset ? rewriteSrcset(value, this.baseUrl, this.proxyOrigin) : toProxyUrl(value, this.baseUrl, this.proxyOrigin)
+    );
   }
 }
 
-class SecurityAttributeStripper {
+class RemoveAttributeRewriter {
+  constructor(private readonly attributeName: string) {}
+  element(element: Element) { element.removeAttribute(this.attributeName); }
+}
+
+function rewriteCssReferences(css: string, baseUrl: string, proxyOrigin: string): string {
+  return css
+    .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (_match, _quote: string, value: string) =>
+      `url("${toProxyUrl(value, baseUrl, proxyOrigin).replace(/"/g, '%22')}")`)
+    .replace(/(@import\s+)(['"])([^'"]+)\2/gi, (_match, prefix: string, quote: string, value: string) =>
+      prefix + quote + toProxyUrl(value, baseUrl, proxyOrigin) + quote);
+}
+
+class InlineStyleRewriter {
+  constructor(private readonly baseUrl: string, private readonly proxyOrigin: string) {}
   element(element: Element) {
-    element.removeAttribute('integrity');
-    element.removeAttribute('nonce');
-    element.removeAttribute('crossorigin');
+    const value = element.getAttribute('style');
+    if (value) element.setAttribute('style', rewriteCssReferences(value, this.baseUrl, this.proxyOrigin));
   }
 }
 
-class StyleTagRewriter {
+class StyleElementRewriter {
   private content = '';
-  constructor(private baseUrl: string, private proxyOrigin: string) {}
+  constructor(private readonly baseUrl: string, private readonly proxyOrigin: string) {}
   text(chunk: Text) {
     this.content += chunk.text;
     if (chunk.lastInTextNode) {
@@ -236,63 +215,26 @@ class StyleTagRewriter {
   }
 }
 
-class StyleAttributeRewriter {
-  constructor(private baseUrl: string, private proxyOrigin: string) {}
-  element(element: Element) {
-    const style = element.getAttribute('style');
-    if (style) element.setAttribute('style', rewriteCssReferences(style, this.baseUrl, this.proxyOrigin));
-  }
-}
-
-function rewriteCssReferences(css: string, baseUrl: string, proxyOrigin: string): string {
-  return css
-    .replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (_m, _quote: string, value: string) =>
-      'url("' + rewriteUrl(value, baseUrl, proxyOrigin).replace(/"/g, '%22') + '")')
-    .replace(/(@import\s+)(['"])([^'"]+)\2/gi, (_m, prefix: string, quote: string, value: string) =>
-      prefix + quote + rewriteUrl(value, baseUrl, proxyOrigin) + quote);
-}
-
 class HeadInjector {
-  constructor(private clientScript: string) {}
-
-  element(element: Element) {
-    element.prepend(this.clientScript, { html: true });
-  }
+  constructor(private readonly script: string) {}
+  element(element: Element) { element.prepend(this.script, { html: true }); }
 }
 
-function generateClientScript(targetUrl: URL, baseHref: string): string {
+function generateClientScript(targetUrl: URL, proxyOrigin: string): string {
   return `<script data-shadow-proxy="runtime">(function(){
-var base=${JSON.stringify(baseHref)}, prefix=location.origin+'/proxy?url=', authToken=sessionStorage.getItem('shadowProxyToken')||'';
-function route(value,baseUrl){if(value==null)return value;var raw=String(value).trim();if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw)||raw.indexOf(prefix)===0||raw.indexOf('/proxy?url=')===0)return raw;try{return prefix+encodeURIComponent(new URL(raw,baseUrl||base).href)}catch(e){return raw}}
-function routeSrcset(value){var out=[],i=0;while(i<value.length){while(i<value.length&&(value.charCodeAt(i)<=32||value[i]===','))i++;if(i>=value.length)break;var start=i,isData=value.slice(i,i+5).toLowerCase()==='data:';while(i<value.length&&value.charCodeAt(i)>32&&(isData||value[i]!==','))i++;var url=value.slice(start,i),descriptor='';if(value[i]===',')i++;else{while(i<value.length&&value.charCodeAt(i)<=32)i++;var d=i;while(i<value.length&&value[i]!==',')i++;descriptor=value.slice(d,i).trim();if(value[i]===',')i++}if(url)out.push(route(url)+(descriptor?' '+descriptor:''))}return out.join(', ')}
-function rewriteElement(el){
-  if(!el||el.nodeType!==1)return;
-  var tag=(el.tagName||'').toLowerCase();
-  if(tag==='style'){var css=el.textContent||'',nextCss=css.replace(/url\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi,function(_m,_q,url){return 'url("'+route(url).replace(/"/g,'%22')+'")'}).replace(/(@import\\s+)(['"])([^'"]+)\\2/gi,function(_m,prefix,quote,url){return prefix+quote+route(url)+quote});if(nextCss!==css)el.textContent=nextCss}
-  if(tag==='script'||tag==='link'||tag==='img'){el.removeAttribute('integrity');el.removeAttribute('nonce');el.removeAttribute('crossorigin')}
-  ['href','src','action','poster','data-src','data','srcset','imagesrcset'].forEach(function(name){
-    var value=el.getAttribute(name); if(!value)return;
-    var next=(name==='srcset'||name==='imagesrcset')?routeSrcset(value):route(value);
-    if(next!==value)el.setAttribute(name,next)
-  });
-  var style=el.getAttribute('style');if(style){var nextStyle=style.replace(/url\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi,function(_m,_q,url){return 'url("'+route(url).replace(/"/g,'%22')+'")'});if(nextStyle!==style)el.setAttribute('style',nextStyle)}
-}
-if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:${JSON.stringify(targetUrl.href)},baseHref:base,targetOrigin:${JSON.stringify(targetUrl.origin)}});
-document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented||e.button!==0)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=route(href,base);a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
-document.addEventListener('auxclick',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=route(href);a.setAttribute('href',destination);if(e.button===1){e.preventDefault();e.stopImmediatePropagation();window.open(destination,'_blank')}},true);
-document.addEventListener('submit',function(e){var f=e.target;if(!f||!f.tagName||f.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=route(f.getAttribute('action')||base);if((f.method||'get').toLowerCase()==='get'){var target=new URL(new URL(action,location.href).searchParams.get('url')||base);new FormData(f).forEach(function(v,k){if(typeof v==='string')target.searchParams.append(k,v)});window.location.href=prefix+encodeURIComponent(target.href)}else{f.action=action;HTMLFormElement.prototype.submit.call(f)}},true);
-var observer=new MutationObserver(function(records){records.forEach(function(record){if(record.type==='attributes'){rewriteElement(record.target);return}record.addedNodes.forEach(function(node){if(node.nodeType!==1)return;rewriteElement(node);node.querySelectorAll('a,area,base,link,script,img,iframe,form,video,audio,source,track,embed,object,[style]').forEach(rewriteElement)})})});
-observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['href','src','action','poster','data-src','data','srcset','imagesrcset','style','integrity','nonce','crossorigin']});
-var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?route(url):url,name,features)};
-['pushState','replaceState'].forEach(function(method){var original=history[method];history[method]=function(state,title,url){if(url){var absolute=new URL(url,base).href;base=absolute;url=route(absolute)}return original.call(this,state,title,url)}});
-var fetch0=window.fetch;window.fetch=function(input,init){var headers=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));if(authToken)headers.set('X-Shadow-Token',authToken);init=Object.assign({},init||{},{headers:headers,credentials:'include'});if(typeof input==='string'||input instanceof URL)input=route(input);else if(input&&input.url)input=new Request(route(input.url),input);return fetch0.call(this,input,init)};
-var xhr0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);args[1]=route(url);var result=xhr0.apply(this,args);if(authToken)this.setRequestHeader('X-Shadow-Token',authToken);return result};
+var base=${JSON.stringify(targetUrl.href)},origin=${JSON.stringify(proxyOrigin)},prefix=origin+'/proxy/',queryPrefix=origin+'/proxy?url=';
+function toProxyUrl(value,baseUrl){if(value==null)return value;var raw=String(value).trim();if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw))return raw;if(raw.indexOf('/proxy/')===0||raw.indexOf('/proxy?url=')===0||raw.indexOf(prefix)===0||raw.indexOf(queryPrefix)===0)return raw;try{var resolved=new URL(raw,baseUrl||base);if(resolved.origin===origin&&(resolved.pathname.indexOf('/proxy/')===0||resolved.pathname==='/proxy'))return resolved.pathname+resolved.search+resolved.hash;if(resolved.protocol!=='http:'&&resolved.protocol!=='https:')return raw;return prefix+resolved.href}catch(e){return raw}}
+function targetFromProxy(value){try{var u=new URL(value,location.href);if(u.origin===origin&&u.pathname.indexOf('/proxy/')===0)return new URL(u.pathname.slice(7)+u.search);var q=u.searchParams.get('url');return q?new URL(q):null}catch(e){return null}}
+if(navigator.serviceWorker&&navigator.serviceWorker.controller)navigator.serviceWorker.controller.postMessage({type:'SET_TARGET_URL',targetUrl:base,baseHref:base});
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a');if(!a||e.defaultPrevented)return;var href=a.getAttribute('href');if(!href||/^(#|javascript:)/i.test(href.trim()))return;var destination=toProxyUrl(href,base);a.setAttribute('href',destination);if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();e.stopImmediatePropagation();if((a.getAttribute('target')||'').toLowerCase()==='_blank')window.open(destination,'_blank');else window.location.href=destination},true);
+document.addEventListener('submit',function(e){var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;e.preventDefault();e.stopImmediatePropagation();var action=toProxyUrl(form.getAttribute('action')||base,base);if((form.method||'get').toLowerCase()==='get'){var target=targetFromProxy(action)||new URL(action,base);new FormData(form).forEach(function(value,key){if(typeof value==='string')target.searchParams.append(key,value)});window.location.href=toProxyUrl(target.href,base)}else{form.action=action;HTMLFormElement.prototype.submit.call(form)}},true);
+var open0=window.open;window.open=function(url,name,features){return open0.call(this,url?toProxyUrl(url,base):url,name,features)};
+['pushState','replaceState'].forEach(function(method){var original=history[method];history[method]=function(state,title,url){if(url){var resolved=new URL(url,base);url=toProxyUrl(resolved.href,base);if(resolved.origin!==origin)base=resolved.href}return original.call(this,state,title,url)}});
+var fetch0=window.fetch;window.fetch=function(input,init){var headers=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));init=Object.assign({},init||{},{headers:headers,credentials:'include'});if(typeof input==='string'||input instanceof URL)input=toProxyUrl(input,base);else if(input&&input.url)input=new Request(toProxyUrl(input.url,base),input);return fetch0.call(this,input,init)};
+var xhr0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);args[1]=toProxyUrl(url,base);return xhr0.apply(this,args)};
 })();</script>`;
 }
 
-/**
- * Categorized, user-friendly HTML error page
- */
 function renderErrorPage(options: {
   category: 'INVALID_URL' | 'OFFLINE' | 'BLOCKED' | 'SERVER_ERROR' | 'TIMEOUT';
   targetUrl?: string;
@@ -478,340 +420,192 @@ function escapeHtml(str: string): string {
 
 async function handleProxy(request: Request, env: Env): Promise<Response> {
   const requestUrl = new URL(request.url);
-  const isHttps = requestUrl.protocol === 'https:';
   const isNav = isTopLevelNavigation(request);
-
-  // 1. Verify Authentication
   const authenticated = await checkAuth(request, env);
   if (!authenticated) {
-    if (request.method === 'GET' && isNav) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: `/login?redirect=${encodeURIComponent(requestUrl.pathname + requestUrl.search)}`,
-          'Cache-Control': 'no-store, no-cache, must-revalidate',
-        },
-      });
-    }
-    return new Response(
-      JSON.stringify({
-        error: 'Unauthorized',
-        message: 'Valid session required. Please authenticate at /login.',
-      }),
-      {
-        status: 401,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-      }
-    );
-  }
-
-  // 2. Handle CORS preflight
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD',
-        'Access-Control-Allow-Headers': '*',
-        'Access-Control-Allow-Credentials': 'true',
-        'Access-Control-Max-Age': '86400',
-      },
-    });
-  }
-
-  // 3. Extract and parse Target URL
-  const targetUrlStr = extractTargetUrl(requestUrl);
-  if (!targetUrlStr) {
     if (isNav) {
-      return renderErrorPage({
-        category: 'INVALID_URL',
-        statusCode: 400,
-        targetUrl: '',
-      });
+      return new Response(null, { status: 302, headers: {
+        Location: `/login?redirect=${encodeURIComponent(requestUrl.pathname + requestUrl.search)}`,
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      }});
     }
-    return new Response(JSON.stringify({ error: 'Missing URL parameter' }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
+    return new Response(JSON.stringify({ error: 'Unauthorized', message: 'Valid session required. Please authenticate at /login.' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
     });
+  }
+
+  // Keep the existing query-style landing-page link working, then use path-based URLs for all proxy pages.
+  if (requestUrl.pathname === '/proxy' && requestUrl.searchParams.has('url')) {
+    const queryTarget = normalizeTargetUrl(requestUrl.searchParams.get('url') || '');
+    if (!queryTarget) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: requestUrl.searchParams.get('url') || '' });
+    return new Response(null, { status: 302, headers: {
+      Location: toProxyUrl(queryTarget, queryTarget, requestUrl.origin),
+      'Cache-Control': 'no-store',
+    }});
+  }
+
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: {
+      'Access-Control-Allow-Origin': requestUrl.origin,
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD',
+      'Access-Control-Allow-Headers': '*',
+      'Access-Control-Allow-Credentials': 'true',
+      'Access-Control-Max-Age': '86400',
+    }});
+  }
+
+  const targetText = extractTargetUrl(requestUrl);
+  if (!targetText) {
+    if (isNav) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: '' });
+    return new Response(JSON.stringify({ error: 'Missing URL parameter' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 
   let targetUrl: URL;
   try {
-    targetUrl = new URL(targetUrlStr);
+    targetUrl = new URL(targetText);
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') throw new Error('Unsupported protocol');
   } catch {
-    if (isNav) {
-      return renderErrorPage({
-        category: 'INVALID_URL',
-        statusCode: 400,
-        targetUrl: targetUrlStr,
-      });
-    }
-    return new Response(JSON.stringify({ error: 'Invalid URL', targetUrl: targetUrlStr }), {
-      status: 400,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    if (isNav) return renderErrorPage({ category: 'INVALID_URL', statusCode: 400, targetUrl: targetText });
+    return new Response(JSON.stringify({ error: 'Invalid URL', targetUrl: targetText }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 
-  // 4. Build upstream request headers
   const upstreamHeaders = new Headers();
-  const disallowedClientHeaders = new Set([
-    'host',
-    'connection',
-    'keep-alive',
-    'cf-connecting-ip',
-    'cf-ipcountry',
-    'cf-ray',
-    'cf-visitor',
-    'x-forwarded-for',
-    'x-forwarded-proto',
-    'x-real-ip',
-    'x-shadow-token',
-    'sec-fetch-dest',
-    'sec-fetch-mode',
-    'sec-fetch-site',
-    'sec-fetch-user',
-    'origin',
-    'referer',
+  const blockedHeaders = new Set([
+    'host', 'connection', 'keep-alive', 'cf-connecting-ip', 'cf-ipcountry', 'cf-ray',
+    'cf-visitor', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip', 'x-shadow-token',
+    'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-user', 'origin', 'referer',
   ]);
-
   request.headers.forEach((value, key) => {
-    const lowerKey = key.toLowerCase();
-    if (!disallowedClientHeaders.has(lowerKey)) {
-      if (lowerKey === 'cookie') {
-        const cookies = parseCookies(value);
-        delete cookies['cf_proxy_token'];
-        delete cookies['auth_token'];
-        const filteredCookie = Object.entries(cookies)
-          .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-          .join('; ');
-        if (filteredCookie) {
-          upstreamHeaders.set('Cookie', filteredCookie);
-        }
-      } else if (lowerKey === 'authorization' || lowerKey === 'x-auth-token') {
-        const expected = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
-        const clean = value.replace(/^Bearer\s+/i, '').trim();
-        if (expected && clean === expected) {
-          // proxy internal token, don't forward
-        } else {
-          upstreamHeaders.set(key, value);
-        }
-      } else {
-        upstreamHeaders.set(key, value);
-      }
+    const name = key.toLowerCase();
+    if (blockedHeaders.has(name)) return;
+    if (name === 'cookie') {
+      const cookies = parseCookies(value);
+      delete cookies.cf_proxy_token;
+      delete cookies.auth_token;
+      const filtered = Object.entries(cookies).map(([cookieName, cookieValue]) => `${cookieName}=${encodeURIComponent(cookieValue)}`).join('; ');
+      if (filtered) upstreamHeaders.set('Cookie', filtered);
+      return;
     }
+    if (name === 'authorization' || name === 'x-auth-token') {
+      const expected = env.AUTH_TOKEN ? env.AUTH_TOKEN.trim() : '';
+      if (expected && value.replace(/^Bearer\s+/i, '').trim() === expected) return;
+    }
+    upstreamHeaders.set(key, value);
   });
 
-  // Keep Content-Type for POST requests (YouTube /youtubei JSON API)
-  if (request.headers.has('content-type')) {
-    upstreamHeaders.set('Content-Type', request.headers.get('content-type')!);
-  }
+  const isYouTubeHost = /(^|\.)(youtube\.com|youtu\.be|ytimg\.com|googlevideo\.com)$/i.test(targetUrl.hostname);
+  upstreamHeaders.set('Origin', isYouTubeHost ? 'https://www.youtube.com' : targetUrl.origin);
+  upstreamHeaders.set('Referer', isYouTubeHost ? 'https://www.youtube.com/' : targetUrl.href);
+  upstreamHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36');
+  if (isYouTubeHost) upstreamHeaders.set('Accept-Language', 'en-US,en;q=0.9');
 
-  // Keep Range headers for video/audio streaming (YouTube googlevideo)
-  const rangeHeader = request.headers.get('Range');
-  if (rangeHeader) {
-    upstreamHeaders.set('Range', rangeHeader);
-  }
-  const ifRange = request.headers.get('If-Range');
-  if (ifRange) {
-    upstreamHeaders.set('If-Range', ifRange);
-  }
-
-  const hostname = targetUrl.hostname.toLowerCase();
-  const isYouTubeMediaHost =
-    hostname === 'youtube.com' ||
-    hostname.endsWith('.youtube.com') ||
-    hostname === 'youtu.be' ||
-    hostname.endsWith('.youtu.be') ||
-    hostname.endsWith('.ytimg.com') ||
-    hostname.endsWith('.googlevideo.com');
-  upstreamHeaders.set('Origin', isYouTubeMediaHost ? 'https://www.youtube.com' : targetUrl.origin);
-  upstreamHeaders.set('Referer', isYouTubeMediaHost ? 'https://www.youtube.com/' : targetUrl.href);
-  upstreamHeaders.set(
-    'User-Agent',
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'
-  );
-  if (isYouTubeMediaHost) upstreamHeaders.set('Accept-Language', 'en-US,en;q=0.9');
-
-  const hasBody = !['GET', 'HEAD'].includes(request.method);
-
+  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
   let upstreamResponse: Response;
   try {
-    const upstreamInit: RequestInit & { duplex?: 'half' } = {
+    const init: RequestInit & { duplex?: 'half' } = {
       method: request.method,
       headers: upstreamHeaders,
       body: hasBody ? request.body : undefined,
       redirect: 'manual',
     };
-    if (hasBody) upstreamInit.duplex = 'half';
-    upstreamResponse = await fetch(targetUrl.href, upstreamInit);
-  } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    if (hasBody) init.duplex = 'half';
+    upstreamResponse = await fetch(targetUrl.href, init);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     if (isNav) {
-      if (errorMsg.includes('ENOTFOUND') || errorMsg.includes('getaddrinfo') || errorMsg.includes('not found')) {
-        return renderErrorPage({
-          category: 'OFFLINE',
-          statusCode: 404,
-          targetUrl: targetUrl.href,
-        });
-      }
-      return renderErrorPage({
-        category: 'TIMEOUT',
-        statusCode: 504,
-        targetUrl: targetUrl.href,
-        detail: errorMsg,
-      });
+      const category = /ENOTFOUND|getaddrinfo|not found/i.test(detail) ? 'OFFLINE' : 'TIMEOUT';
+      return renderErrorPage({ category, statusCode: category === 'OFFLINE' ? 404 : 504, targetUrl: targetUrl.href, detail });
     }
-    return new Response(
-      JSON.stringify({
-        error: 'Fetch Failed',
-        targetUrl: targetUrl.href,
-        detail: errorMsg,
-      }),
-      {
-        status: 502,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-      }
-    );
+    return new Response(JSON.stringify({ error: 'Fetch Failed', targetUrl: targetUrl.href, detail }), {
+      status: 502, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
   }
 
-  // Handle upstream error status codes for top-level navigations
-  if (isNav && upstreamResponse.status >= 400 && upstreamResponse.status < 600) {
+  if (isNav && upstreamResponse.status >= 400) {
     if (upstreamResponse.status === 403 || upstreamResponse.status === 429) {
-      return renderErrorPage({
-        category: 'BLOCKED',
-        statusCode: upstreamResponse.status,
-        targetUrl: targetUrl.href,
-      });
+      return renderErrorPage({ category: 'BLOCKED', statusCode: upstreamResponse.status, targetUrl: targetUrl.href });
     }
     if (upstreamResponse.status === 404) {
-      return renderErrorPage({
-        category: 'OFFLINE',
-        statusCode: 404,
-        targetUrl: targetUrl.href,
-      });
+      return renderErrorPage({ category: 'OFFLINE', statusCode: 404, targetUrl: targetUrl.href });
     }
     if (upstreamResponse.status >= 500) {
-      return renderErrorPage({
-        category: 'SERVER_ERROR',
-        statusCode: upstreamResponse.status,
-        targetUrl: targetUrl.href,
-      });
+      return renderErrorPage({ category: 'SERVER_ERROR', statusCode: upstreamResponse.status, targetUrl: targetUrl.href });
     }
   }
 
-  // 5. Build client response headers
-  const responseHeaders = new Headers(upstreamResponse.headers);
-
-  // Strip restrictive security headers
-  const headersToStrip = [
-    'content-security-policy',
-    'content-security-policy-report-only',
-    'x-frame-options',
-    'cross-origin-embedder-policy',
-    'cross-origin-opener-policy',
-    'cross-origin-resource-policy',
+  const headers = new Headers(upstreamResponse.headers);
+  for (const name of [
+    'content-security-policy', 'content-security-policy-report-only', 'x-frame-options',
+    'cross-origin-embedder-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy',
     'strict-transport-security',
-  ];
-  for (const header of headersToStrip) {
-    responseHeaders.delete(header);
-  }
+  ]) headers.delete(name);
 
-  const finalTargetUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : targetUrl;
-
-  // Rewrite every upstream redirect target back through the proxy.
-  const location = responseHeaders.get('location');
+  const finalUrl = upstreamResponse.url ? new URL(upstreamResponse.url) : targetUrl;
+  const location = headers.get('location');
   if (location) {
     try {
-      const resolvedRedirect = new URL(location, finalTargetUrl.href).href;
-      responseHeaders.set(
-        'Location',
-        `${requestUrl.origin}/proxy?url=${encodeURIComponent(resolvedRedirect)}`
-      );
-    } catch {
-      // ignore
-    }
+      const resolvedLocation = new URL(location, finalUrl.href);
+      headers.set('Location', toProxyUrl(resolvedLocation.href, finalUrl, requestUrl.origin));
+    } catch { /* Keep an invalid upstream Location from breaking the response. */ }
   }
 
-  // CORS headers
-  responseHeaders.set('Access-Control-Allow-Origin', '*');
-  responseHeaders.set('Access-Control-Allow-Credentials', 'true');
-  responseHeaders.set('Access-Control-Expose-Headers', '*');
-
-  // Media Range headers
-  if (upstreamResponse.headers.has('accept-ranges')) {
-    responseHeaders.set('accept-ranges', upstreamResponse.headers.get('accept-ranges')!);
+  headers.set('Access-Control-Allow-Origin', request.headers.get('Origin') || requestUrl.origin);
+  headers.set('Access-Control-Allow-Credentials', 'true');
+  headers.set('Access-Control-Expose-Headers', '*');
+  for (const name of ['accept-ranges', 'content-range']) {
+    const value = upstreamResponse.headers.get(name);
+    if (value) headers.set(name, value);
   }
-  if (upstreamResponse.headers.has('content-range')) {
-    responseHeaders.set('content-range', upstreamResponse.headers.get('content-range')!);
-  }
+  if (isNav && env.AUTH_TOKEN) headers.append('Set-Cookie', await buildSessionCookieHeader(env, requestUrl.protocol === 'https:'));
 
-  // Cache headers
-  const contentType = responseHeaders.get('content-type') || '';
-
-  // Sliding 1-hour session renewal
-  if (isNav && env.AUTH_TOKEN) {
-    const cookieHeader = await buildSessionCookieHeader(env, isHttps);
-    responseHeaders.append('Set-Cookie', cookieHeader);
-  }
-
-  const baseHref = finalTargetUrl.href;
-  responseHeaders.set('X-Proxied-Url', finalTargetUrl.href);
-  responseHeaders.set('X-Proxied-Base', baseHref);
-  responseHeaders.set('X-Proxied-Origin', finalTargetUrl.origin);
-
-  // 6. Streaming HTMLRewriter for text/html responses
-  if (contentType.includes('text/html') && upstreamResponse.body) {
-    responseHeaders.delete('content-length');
-
-    const clientScript = generateClientScript(finalTargetUrl, baseHref);
+  const contentType = headers.get('content-type') || '';
+  if (contentType.toLowerCase().includes('text/html') && upstreamResponse.body) {
+    headers.delete('content-length');
     const rewriter = new HTMLRewriter()
-      .on('head', new HeadInjector(clientScript))
-      .on('[href]', new AttributeRewriter('href', baseHref, requestUrl.origin))
-      .on('[src]', new AttributeRewriter('src', baseHref, requestUrl.origin))
-      .on('[action]', new AttributeRewriter('action', baseHref, requestUrl.origin))
-      .on('[poster]', new AttributeRewriter('poster', baseHref, requestUrl.origin))
-      .on('[data-src]', new AttributeRewriter('data-src', baseHref, requestUrl.origin))
-      .on('[data]', new AttributeRewriter('data', baseHref, requestUrl.origin))
-      .on('[srcset]', new AttributeRewriter('srcset', baseHref, requestUrl.origin, true))
-      .on('[imagesrcset]', new AttributeRewriter('imagesrcset', baseHref, requestUrl.origin, true))
-      .on('[style]', new StyleAttributeRewriter(baseHref, requestUrl.origin))
-      .on('style', new StyleTagRewriter(baseHref, requestUrl.origin))
-      .on('script', new SecurityAttributeStripper())
-      .on('link', new SecurityAttributeStripper())
-      .on('img', new SecurityAttributeStripper());
-
-    return rewriter.transform(
-      new Response(upstreamResponse.body, {
-        status: upstreamResponse.status,
-        statusText: upstreamResponse.statusText,
-        headers: responseHeaders,
-      })
-    );
+      .on('head', new HeadInjector(generateClientScript(finalUrl, requestUrl.origin)))
+      .on('[href]', new AttributeRewriter('href', finalUrl.href, requestUrl.origin))
+      .on('[src]', new AttributeRewriter('src', finalUrl.href, requestUrl.origin))
+      .on('[action]', new AttributeRewriter('action', finalUrl.href, requestUrl.origin))
+      .on('[poster]', new AttributeRewriter('poster', finalUrl.href, requestUrl.origin))
+      .on('[data-src]', new AttributeRewriter('data-src', finalUrl.href, requestUrl.origin))
+      .on('[srcset]', new AttributeRewriter('srcset', finalUrl.href, requestUrl.origin, true))
+      .on('[integrity]', new RemoveAttributeRewriter('integrity'))
+      .on('[nonce]', new RemoveAttributeRewriter('nonce'))
+      .on('[crossorigin]', new RemoveAttributeRewriter('crossorigin'))
+      .on('[style]', new InlineStyleRewriter(finalUrl.href, requestUrl.origin))
+      .on('style', new StyleElementRewriter(finalUrl.href, requestUrl.origin));
+    return rewriter.transform(new Response(upstreamResponse.body, {
+      status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers,
+    }));
   }
 
   if (contentType.toLowerCase().includes('text/css') && upstreamResponse.body) {
     const css = await upstreamResponse.text();
-    const rewritten = rewriteCssReferences(css, baseHref, requestUrl.origin);
-    responseHeaders.delete('content-length');
-    return new Response(rewritten, { status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers: responseHeaders });
+    headers.delete('content-length');
+    return new Response(rewriteCssReferences(css, finalUrl.href, requestUrl.origin), {
+      status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers,
+    });
   }
 
-  // Stream directly for non-HTML (JSON APIs, media ranges, images, scripts)
   return new Response(upstreamResponse.body, {
-    status: upstreamResponse.status,
-    statusText: upstreamResponse.statusText,
-    headers: responseHeaders,
+    status: upstreamResponse.status, statusText: upstreamResponse.statusText, headers,
   });
 }
 
-const LOCAL_PATHS = new Set(['/','/index.html','/login','/login.html','/browse','/browse.html','/api/auth','/sw.js','/proxy']);
-function isLocalPath(path: string): boolean { return LOCAL_PATHS.has(path); }
+const LOCAL_PATHS = new Set([
+  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/api/auth', '/sw.js', '/proxy',
+]);
 function getRefererTarget(request: Request): URL | null {
-  try { const value=new URL(request.headers.get('Referer')||'').searchParams.get('url'); return value ? new URL(value) : null; } catch { return null; }
+  try {
+    const referrer = new URL(request.headers.get('Referer') || '');
+    const queryTarget = referrer.searchParams.get('url');
+    if (queryTarget) return new URL(queryTarget);
+    const pathTarget = extractTargetUrl(referrer);
+    return pathTarget ? new URL(pathTarget) : null;
+  } catch { return null; }
 }
+
 async function handleAuth(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const isHttps = url.protocol === 'https:';
@@ -888,91 +682,63 @@ export default {
     const url = new URL(request.url);
     const isHttps = url.protocol === 'https:';
 
-    // 1. Allowed Public Routes (login, auth API, public favicon)
     if (url.pathname === '/login' || url.pathname === '/login.html') {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
       }
       if (env.ASSETS) {
-        const loginAssetUrl = new URL('/login.html', request.url);
-        const loginReq = new Request(loginAssetUrl, {
-          method: request.method,
-          headers: request.headers,
-          redirect: 'manual',
+        const assetRequest = new Request(new URL('/login.html', request.url), {
+          method: request.method, headers: request.headers, redirect: 'manual',
         });
-        const loginResponse = await env.ASSETS.fetch(loginReq);
-        const loginHeaders = new Headers(loginResponse.headers);
-        loginHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-        // Never leak a Static Assets clean-URL redirect to the browser.
-        loginHeaders.delete('Location');
-        return new Response(loginResponse.body, {
-          status: 200,
-          headers: loginHeaders,
-        });
+        const assetResponse = await env.ASSETS.fetch(assetRequest);
+        const headers = new Headers(assetResponse.headers);
+        headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        headers.delete('Location');
+        return new Response(assetResponse.body, { status: 200, headers });
       }
       return new Response('Login page not found', { status: 404 });
     }
 
-    if (url.pathname.startsWith('/api/auth')) {
-      return handleAuth(request, env);
-    }
-
+    if (url.pathname.startsWith('/api/auth')) return handleAuth(request, env);
     if (url.pathname === '/favicon.ico' || url.pathname === '/sw.js') {
       if (env.ASSETS) return env.ASSETS.fetch(request);
     }
 
-    if (!isLocalPath(url.pathname) && !url.pathname.startsWith('/api/auth/')) {
-      const refTarget = getRefererTarget(request);
-      if (refTarget) {
+    if (!LOCAL_PATHS.has(url.pathname) && !url.pathname.startsWith('/api/auth/')) {
+      const refererTarget = getRefererTarget(request);
+      if (refererTarget) {
         try {
-          const resolved = new URL(url.pathname + url.search, refTarget);
-          return handleProxy(new Request(new URL('/proxy?url=' + encodeURIComponent(resolved.href), url.origin), request), env);
-        } catch { /* Continue local route handling. */ }
+          const resolved = new URL(url.pathname + url.search, refererTarget);
+          const proxiedRequest = new Request(toProxyUrl(resolved.href, refererTarget, url.origin), request);
+          return handleProxy(proxiedRequest, env);
+        } catch { /* Continue to app routes. */ }
       }
     }
 
-    // 2. /proxy Route
     if (url.pathname === '/proxy' || url.pathname.startsWith('/proxy/')) {
       return handleProxy(request, env);
     }
 
-    // 3. Strict Root & All Other Routes Protection
     const authenticated = await checkAuth(request, env);
     if (!authenticated) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: '/login',
-          'Cache-Control': 'no-store, no-cache, must-revalidate',
-        },
-      });
+      return new Response(null, { status: 302, headers: {
+        Location: '/login',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      }});
     }
 
-    // 4. Authenticated Root Access (index.html) with sliding session renewal
     if (url.pathname === '/' || url.pathname === '/index.html') {
       if (env.ASSETS) {
-        const dashboardUrl = new URL('/index.html', request.url);
-        const dashboardRequest = new Request(dashboardUrl, request);
-        const assetRes = await env.ASSETS.fetch(dashboardRequest);
-        const newHeaders = new Headers(assetRes.headers);
-        newHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
-        if (env.AUTH_TOKEN) {
-          const cookieHeader = await buildSessionCookieHeader(env, isHttps);
-          newHeaders.set('Set-Cookie', cookieHeader);
-        }
-        return new Response(assetRes.body, {
-          status: assetRes.status,
-          statusText: assetRes.statusText,
-          headers: newHeaders,
-        });
+        const assetRequest = new Request(new URL('/index.html', request.url), request);
+        const assetResponse = await env.ASSETS.fetch(assetRequest);
+        const headers = new Headers(assetResponse.headers);
+        headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        if (env.AUTH_TOKEN) headers.set('Set-Cookie', await buildSessionCookieHeader(env, isHttps));
+        return new Response(assetResponse.body, { status: assetResponse.status, statusText: assetResponse.statusText, headers });
       }
     }
 
-    // 5. Fallback to static assets
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
-
+    if (env.ASSETS) return env.ASSETS.fetch(request);
     return new Response('Not Found', { status: 404 });
   },
 };
