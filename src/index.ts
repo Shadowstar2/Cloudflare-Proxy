@@ -844,6 +844,10 @@ export default {
     const url = new URL(request.url);
     const isHttps = url.protocol === 'https:';
 
+    if (url.pathname === '/tos' || url.pathname === '/tos.html') {
+      return Response.redirect(`${url.origin}/terms${url.search}`, 301);
+    }
+
     const publicDocument = PUBLIC_DOCUMENTS.get(url.pathname);
     if (publicDocument) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
