@@ -747,10 +747,12 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
 }
 
 const LOCAL_PATHS = new Set([
-  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/tos', '/tos.html',
+  '/', '/index.html', '/login', '/login.html', '/browse', '/browse.html', '/terms', '/terms.html', '/tos', '/tos.html',
   '/changelog', '/changelog.html', '/api/auth', '/sw.js', '/proxy',
 ]);
 const PUBLIC_DOCUMENTS = new Map([
+  ['/terms', '/tos.html'],
+  ['/terms.html', '/tos.html'],
   ['/tos', '/tos.html'],
   ['/tos.html', '/tos.html'],
   ['/changelog', '/changelog.html'],

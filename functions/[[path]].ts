@@ -67,7 +67,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         }
 
         const htmlPaths = new Set([
-          '/', '/index', '/index.html', '/login', '/login.html',
+          '/', '/index', '/index.html', '/login', '/login.html', '/terms', '/terms.html',
           '/tos', '/tos.html', '/changelog', '/changelog.html',
         ]);
         if (res.status === 200 && (htmlPaths.has(inputUrl.pathname) || /\.html$/i.test(inputUrl.pathname))) {
