@@ -115,6 +115,33 @@
       box-shadow: 0 0 0 3px rgba(120, 42, 212, 0.35);
     }
 
+    .terms-agreement {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.65rem;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      font-weight: 500;
+      line-height: 1.5;
+      letter-spacing: normal;
+      text-transform: none;
+      cursor: pointer;
+    }
+
+    .terms-agreement input {
+      flex: 0 0 auto;
+      width: 1rem;
+      height: 1rem;
+      margin-top: 0.15rem;
+      accent-color: #782ad4;
+    }
+
+    .terms-agreement a {
+      color: #c4b5fd;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
     .btn-login {
       width: 100%;
       padding: 1rem;
@@ -200,6 +227,11 @@
         />
       </div>
 
+      <label class="terms-agreement" for="termsAgreement">
+        <input type="checkbox" id="termsAgreement" name="termsAgreement" required />
+        <span>I have read and agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>.</span>
+      </label>
+
       <button type="submit" class="btn-login" id="submitBtn">
         <span>Unlock &rarr;</span>
       </button>
@@ -215,11 +247,12 @@
       e.preventDefault();
       const input = document.getElementById('passphrase');
       const token = input.value.trim();
+      const termsAgreement = document.getElementById('termsAgreement');
       const btn = document.getElementById('submitBtn');
       const errorMsg = document.getElementById('errorMsg');
       const card = document.getElementById('card');
 
-      if (!token) return;
+      if (!token || !termsAgreement.checked) return;
 
       btn.disabled = true;
       btn.textContent = 'Verifying...';

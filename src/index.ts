@@ -362,7 +362,7 @@ var beacon0=navigator.sendBeacon;if(beacon0)navigator.sendBeacon=function(url,da
 }
 
 function renderErrorPage(options: {
-  category: 'INVALID_URL' | 'OFFLINE' | 'BLOCKED' | 'SERVER_ERROR' | 'TIMEOUT';
+  category: 'INVALID_URL' | 'BAD_REQUEST' | 'CONNECTION_ERROR' | 'OFFLINE' | 'BLOCKED' | 'SERVER_ERROR' | 'TIMEOUT';
   targetUrl?: string;
   statusCode: number;
   detail?: string;
@@ -374,16 +374,28 @@ function renderErrorPage(options: {
 
   switch (options.category) {
     case 'INVALID_URL':
-      badge = '⚠️ Invalid Web Address';
-      title = 'Invalid Web Address';
-      description = `The address provided (<code>${escapeHtml(options.targetUrl || 'unknown')}</code>) is malformed or not a valid HTTP/HTTPS URL.`;
-      suggestion = 'Please check the URL for typos and ensure it begins with <strong>https://</strong> (e.g. <code>https://wikipedia.org</code>).';
+      badge = '400 Bad Request';
+      title = 'Bad Request';
+      description = `The address <code>${escapeHtml(options.targetUrl || 'provided')}</code> is malformed or is not a valid HTTP/HTTPS URL.`;
+      suggestion = 'Check the address and try again.';
+      break;
+    case 'BAD_REQUEST':
+      badge = `${options.statusCode} Bad Request`;
+      title = 'Bad Request';
+      description = `The target site rejected the request (HTTP ${options.statusCode}).`;
+      suggestion = 'Check the address and try again.';
+      break;
+    case 'CONNECTION_ERROR':
+      badge = '502 Bad Gateway';
+      title = 'Could Not Reach Site';
+      description = `The proxy could not connect to <code>${escapeHtml(options.targetUrl || '')}</code>.`;
+      suggestion = 'Check the address or try again later.';
       break;
     case 'OFFLINE':
-      badge = '🔍 404 Site Not Found / Offline';
-      title = 'Site Not Found or Offline';
-      description = `The target server (<code>${escapeHtml(options.targetUrl || '')}</code>) could not be resolved by DNS, or the specific page has been moved or removed.`;
-      suggestion = 'Verify the server domain name, or try searching for the site from the Shadow Proxy home page.';
+      badge = '404 Site Not Found';
+      title = 'Site Not Found';
+      description = `The page at <code>${escapeHtml(options.targetUrl || '')}</code> could not be found.`;
+      suggestion = 'Check the address or try again later.';
       break;
     case 'BLOCKED':
       badge = '🛡️ Blocked by Website Security';
@@ -394,15 +406,15 @@ function renderErrorPage(options: {
     case 'TIMEOUT':
       badge = '⏱️ Connection Timed Out';
       title = 'Connection Timed Out';
-      description = `The target server (<code>${escapeHtml(options.targetUrl || '')}</code>) took too long to respond or dropped the connection.`;
-      suggestion = 'The destination host may be under heavy load or temporarily unavailable. Please try again in a few moments.';
+      description = `The target site at <code>${escapeHtml(options.targetUrl || '')}</code> took too long to respond.`;
+      suggestion = 'Try again in a few moments.';
       break;
     case 'SERVER_ERROR':
     default:
       badge = '💥 Target Server Error';
       title = 'Target Site Server Error';
-      description = `The remote website returned an internal error (HTTP ${options.statusCode}). Its servers may be experiencing a crash or technical outage.`;
-      suggestion = 'This issue originates on the target website itself. Please try reloading or check back later.';
+      description = `The target site returned an error (HTTP ${options.statusCode}).`;
+      suggestion = 'Try again later.';
       break;
   }
 
@@ -649,8 +661,9 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     if (isNav) {
-      const category = /ENOTFOUND|getaddrinfo|not found/i.test(detail) ? 'OFFLINE' : 'TIMEOUT';
-      return renderErrorPage({ category, statusCode: category === 'OFFLINE' ? 404 : 504, targetUrl: targetUrl.href, detail });
+      const isTimeout = /timeout|timed out/i.test(detail);
+      const category = isTimeout ? 'TIMEOUT' : 'CONNECTION_ERROR';
+      return renderErrorPage({ category, statusCode: isTimeout ? 504 : 502, targetUrl: targetUrl.href, detail });
     }
     return new Response(JSON.stringify({ error: 'Fetch Failed', targetUrl: targetUrl.href, detail }), {
       status: 502, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
@@ -658,6 +671,9 @@ async function handleProxy(request: Request, env: Env): Promise<Response> {
   }
 
   if (isNav && upstreamResponse.status >= 400) {
+    if (upstreamResponse.status === 400) {
+      return renderErrorPage({ category: 'BAD_REQUEST', statusCode: 400, targetUrl: targetUrl.href });
+    }
     if (upstreamResponse.status === 403 || upstreamResponse.status === 429) {
       return renderErrorPage({ category: 'BLOCKED', statusCode: upstreamResponse.status, targetUrl: targetUrl.href });
     }
